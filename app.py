@@ -19833,16 +19833,30 @@ def admin_fulfillment_assign_exchange(record_id):
                             status=400, headers=c, mimetype="application/json")
         notes = f.get("Internal Notes", "") or ""
         pending_prefix = f"EXCHANGE-PENDING: {order} | "
-        new_lines, found = [], None
+        assigned_prefix = f"EXCHANGE-ASSIGNED: {order} | "
+        label_to_bucket = {v: k for k, v in WPS_FUL_BUCKET_LABELS.items()}
+        new_lines, found, old_bucket = [], None, None
         for nl in notes.split("\n"):
-            if nl.strip().startswith(pending_prefix):
-                found = nl.strip()[len(pending_prefix):]
+            st = nl.strip()
+            if st.startswith(pending_prefix):
+                found = st[len(pending_prefix):]
+                new_lines.append(f"EXCHANGE-ASSIGNED: {order} | {found} -> {WPS_FUL_BUCKET_LABELS[bucket]}")
+            elif st.startswith(assigned_prefix) and " -> " in st:
+                # Already assigned: this is a CHANGE (Patty 2026-11-16, the
+                # pencil). Remember the old belt so its unit comes back off.
+                body_part, old_label = st[len(assigned_prefix):].rsplit(" -> ", 1)
+                found = body_part
+                old_bucket = label_to_bucket.get(old_label.strip())
                 new_lines.append(f"EXCHANGE-ASSIGNED: {order} | {found} -> {WPS_FUL_BUCKET_LABELS[bucket]}")
             else:
                 new_lines.append(nl)
         if found is None:
-            return Response(json.dumps({"error": f"No pending exchange for order {order} (already assigned?)"}),
+            return Response(json.dumps({"error": f"No exchange for order {order} on this draft"}),
                             status=409, headers=c, mimetype="application/json")
+        if old_bucket == bucket:
+            return Response(json.dumps({"ok": True, "order": order, "bucket": bucket, "unchanged": True,
+                                        "label": WPS_FUL_BUCKET_LABELS[bucket], "price": WPS_FUL_PRICES[bucket]}),
+                            headers=c, mimetype="application/json")
 
         # Add 1 unit to the product line (find by fulfillment service SKU, else create)
         sku_ids = _wps_service_sku_ids()
@@ -19874,12 +19888,35 @@ def admin_fulfillment_assign_exchange(record_id):
                 timeout=20)
         r2.raise_for_status()
 
+        # A change: take the unit back off the belt it was on. A line left at
+        # zero is deleted — it was only ever this exchange's unit.
+        if old_bucket and old_bucket != bucket and li_ids:
+            old = None
+            for lr in li_recs:
+                sku_raw = lr.get("fields", {}).get("SKU ID (from Product SKU)", [])
+                if sku_raw and sku_raw[0] == WPS_FUL_SERVICE_SKUS[old_bucket]:
+                    old = lr
+                    break
+            if old:
+                old_qty = int(old.get("fields", {}).get("Qty.") or 0) - 1
+                if old_qty > 0:
+                    r4 = req_lib.patch(
+                        f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}/{old['id']}",
+                        headers={**at_headers(write_token), "Content-Type": "application/json"},
+                        json={"fields": {"Qty.": old_qty}}, timeout=20)
+                else:
+                    r4 = req_lib.delete(
+                        f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}/{old['id']}",
+                        headers=at_headers(write_token), timeout=20)
+                r4.raise_for_status()
+
         r3 = req_lib.patch(
             f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{record_id}",
             headers={**at_headers(write_token), "Content-Type": "application/json"},
             json={"fields": {"Internal Notes": "\n".join(new_lines)}}, timeout=20)
         r3.raise_for_status()
         return Response(json.dumps({"ok": True, "order": order, "bucket": bucket,
+                                    "changed_from": WPS_FUL_BUCKET_LABELS.get(old_bucket) if old_bucket else None,
                                     "label": WPS_FUL_BUCKET_LABELS[bucket], "price": price}),
                         headers=c, mimetype="application/json")
     except Exception as e:
