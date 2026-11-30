@@ -17637,14 +17637,6 @@ def _warranty_webhook_inner(record_id, trigger, c):
             )
         fields = rec_resp.json().get("fields", {})
 
-        # Helper: format Airtable date (YYYY-MM-DD) as ShipStation paymentDate
-        def _ss_payment_date(airtable_date_str):
-            if airtable_date_str:
-                d = (airtable_date_str or "").strip()[:10]  # take YYYY-MM-DD portion
-                if d:
-                    return f"{d}T00:00:00.0000000"
-            return None
-
         # ────────────────────────────────────────────────────────────────
         # TRIGGER: approval_changed
         # ────────────────────────────────────────────────────────────────
@@ -17823,7 +17815,6 @@ def _warranty_webhook_inner(record_id, trigger, c):
                 today_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000")
                 _caddr = {"name": f"{first_name} {last_name}".strip(), "street1": address,
                           "city": city, "state": state, "postalCode": zip_code, "country": "US", "phone": phone}
-                _pd = _ss_payment_date(fields.get("Request Date"))
                 _order_payload = {"orderNumber": order_ref, "orderKey": order_ref, "orderStatus": "awaiting_shipment",
                           "orderDate": today_str, "billTo": _caddr, "shipTo": _caddr,
                           "items": [{"name": replacement_item, "quantity": 1, "unitPrice": 0}],
@@ -17835,8 +17826,9 @@ def _warranty_webhook_inner(record_id, trigger, c):
                     _order_payload["internalNotes"] = _ss_notes
                 if email:
                     _order_payload["customerEmail"] = email
-                if _pd:
-                    _order_payload["paymentDate"] = _pd
+                # Paid date = order date, always (Patty 2026-11-30): ShipStation
+                # counts days awaiting shipment from it.
+                _order_payload["paymentDate"] = _order_payload["orderDate"]
                 order_resp = req_lib.post(
                     "https://ssapi.shipstation.com/orders/createorder",
                     headers={**ss_headers(), "Content-Type": "application/json"},
@@ -17911,7 +17903,6 @@ def _warranty_webhook_inner(record_id, trigger, c):
                 today_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000")
                 _caddr = {"name": f"{first_name} {last_name}".strip(), "street1": address,
                           "city": city, "state": state, "postalCode": zip_code, "country": "US", "phone": phone}
-                _pd = _ss_payment_date(fields.get("Request Date"))
                 _order_payload = {"orderNumber": order_ref, "orderKey": order_ref, "orderStatus": "awaiting_shipment",
                           "orderDate": today_str, "billTo": _caddr, "shipTo": _caddr,
                           "items": [{"name": replacement_item, "quantity": 1, "unitPrice": 0}],
@@ -17925,8 +17916,9 @@ def _warranty_webhook_inner(record_id, trigger, c):
                     _order_payload["internalNotes"] = _ss_notes
                 if email:
                     _order_payload["customerEmail"] = email
-                if _pd:
-                    _order_payload["paymentDate"] = _pd
+                # Paid date = order date, always (Patty 2026-11-30): ShipStation
+                # counts days awaiting shipment from it.
+                _order_payload["paymentDate"] = _order_payload["orderDate"]
                 order_resp = req_lib.post(
                     "https://ssapi.shipstation.com/orders/createorder",
                     headers={**ss_headers(), "Content-Type": "application/json"},
@@ -18021,7 +18013,6 @@ def _warranty_webhook_inner(record_id, trigger, c):
                 "country":    "US",
                 "phone":      phone,
             }
-            _pd = _ss_payment_date(fields.get("Received Date"))
             _repair_payload = {
                 "orderNumber": warranty_order_num,
                 "orderKey":    warranty_order_num,
@@ -18047,8 +18038,9 @@ def _warranty_webhook_inner(record_id, trigger, c):
                 _repair_payload["internalNotes"] = _ss_notes
             if email:
                 _repair_payload["customerEmail"] = email
-            if _pd:
-                _repair_payload["paymentDate"] = _pd
+            # Paid date = order date, always (Patty 2026-11-30): ShipStation
+            # counts days awaiting shipment from it.
+            _repair_payload["paymentDate"] = _repair_payload["orderDate"]
             order_resp = req_lib.post(
                 "https://ssapi.shipstation.com/orders/createorder",
                 headers={**ss_headers(), "Content-Type": "application/json"},
