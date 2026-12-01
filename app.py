@@ -17489,6 +17489,17 @@ def _wa_email_footer():
 </body></html>"""
 
 
+def _replacement_qty(fields):
+    """How many of the Replacement Item to send (Patty 2026-12-01, change
+    request 123). Set by CS on the BA Ops decision form; blank = 1, the old
+    behaviour. Capped 1-20 like the form."""
+    try:
+        q = int(fields.get("Replacement Quantity") or 1)
+    except (TypeError, ValueError):
+        q = 1
+    return max(1, min(20, q))
+
+
 def _send_warranty_replace_email(to_email, first_name, replacement_item, label_pdf_b64=None, note=None):
     """Replace approval email — includes return label if provided."""
     if not SENDGRID_API_KEY:
@@ -17817,7 +17828,7 @@ def _warranty_webhook_inner(record_id, trigger, c):
                           "city": city, "state": state, "postalCode": zip_code, "country": "US", "phone": phone}
                 _order_payload = {"orderNumber": order_ref, "orderKey": order_ref, "orderStatus": "awaiting_shipment",
                           "orderDate": today_str, "billTo": _caddr, "shipTo": _caddr,
-                          "items": [{"name": replacement_item, "quantity": 1, "unitPrice": 0}],
+                          "items": [{"name": replacement_item, "quantity": _replacement_qty(fields), "unitPrice": 0}],
                           "advancedOptions": {"storeId": 241180}}
                 # ShipStation Notes (2026-08-21): typed by CS on the decision
                 # form, lands in the SS order's internal notes.
@@ -17905,7 +17916,7 @@ def _warranty_webhook_inner(record_id, trigger, c):
                           "city": city, "state": state, "postalCode": zip_code, "country": "US", "phone": phone}
                 _order_payload = {"orderNumber": order_ref, "orderKey": order_ref, "orderStatus": "awaiting_shipment",
                           "orderDate": today_str, "billTo": _caddr, "shipTo": _caddr,
-                          "items": [{"name": replacement_item, "quantity": 1, "unitPrice": 0}],
+                          "items": [{"name": replacement_item, "quantity": _replacement_qty(fields), "unitPrice": 0}],
                           "weight": {"value": 4, "units": "ounces"},
                           "dimensions": {"units": "inches", "length": 8, "width": 6, "height": 2},
                           "advancedOptions": {"storeId": 241180}}
