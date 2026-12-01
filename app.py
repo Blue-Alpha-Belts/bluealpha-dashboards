@@ -201,6 +201,39 @@ if not QUOTE_SECRET_KEY:
 
 STRIPE_SECRET_KEY        = os.environ.get("STRIPE_SECRET_KEY", "")
 
+# ── Blue Alpha Ops (BAO) orders API — Airtable Exit domain 5 ──────────────
+# With CS_ORDERS_URL and CS_ORDERS_KEY set, every quote / sales order /
+# invoice this app used to write into Airtable is made by BAO instead
+# (Blue Alpha Project B, src/cs/mo-api.ts), which numbers it from its own
+# sequence, creates the Stripe links itself, and copies every row into
+# Airtable — so the pages, PDFs and emails here keep reading Airtable as
+# before. Unset, nothing changes. Setting the variable IS the switch for
+# this app (PHASE3-PROPOSAL-DOMAIN5.md §4); it goes with turning off the
+# five Airtable automations named there.
+CS_ORDERS_URL = os.environ.get("CS_ORDERS_URL", "").rstrip("/")
+CS_ORDERS_KEY = os.environ.get("CS_ORDERS_KEY", "")
+
+def _bao_orders_on():
+    return bool(CS_ORDERS_URL and CS_ORDERS_KEY)
+
+def _bao(method, path, body=None, timeout=60):
+    """One call to BAO's orders API. Raises on any non-2xx with BAO's own message."""
+    r = req_lib.request(method, f"{CS_ORDERS_URL}/api/orders{path}",
+                        headers={"X-Orders-Key": CS_ORDERS_KEY, "Content-Type": "application/json"},
+                        json=body if body is not None else {}, timeout=timeout)
+    try:
+        j = r.json()
+    except Exception:
+        j = {"error": (r.text or "")[:300]}
+    if not r.ok:
+        raise RuntimeError(f"BAO {r.status_code}: {j.get('error') or j}")
+    return j
+
+def _bao_refused(c):
+    """The admin routes BAO's own pages replaced: once BAO writes these documents, this app no longer may."""
+    return Response(json.dumps({"error": "This is handled in Blue Alpha Ops now (Airtable Exit domain 5): use its Orders page."}),
+                    status=409, headers=c, mimetype="application/json")
+
 # WooCommerce REST API (read-only key; used to warn/block on already-refunded orders)
 WC_API_URL          = os.environ.get("WC_API_URL", "https://www.bluealphabelts.com")
 WC_CONSUMER_KEY     = os.environ.get("WC_CONSUMER_KEY", "")
@@ -7503,7 +7536,7 @@ def create_quote():
 
         # 2. Get next order ID — use read token (write token may lack read scope)
         read_token = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
-        order_id_str = _next_order_id(read_token)
+        order_id_str = "" if _bao_orders_on() else _next_order_id(read_token)
         doc_prefix   = "SO" if order_type == "Sales Order" else "QU"
         quote_number = f"{doc_prefix}-{order_id_str}"
 
@@ -7561,55 +7594,71 @@ def create_quote():
         if expiry_str:
             mo_body["fields"]["Expiry Date"] = expiry_str
 
-        mo_r = req_lib.post(
-            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}",
-            headers={**at_headers(token), "Content-Type": "application/json"},
-            json=mo_body,
-            timeout=15,
-        )
-        if not mo_r.ok:
-            err_detail = ""
-            try: err_detail = mo_r.json()
-            except Exception: err_detail = mo_r.text
-            print(f"[create_quote] MO creation failed {mo_r.status_code}: {err_detail}")
-            return Response(json.dumps({"error": f"Order creation failed ({mo_r.status_code}): {err_detail}"}),
-                            status=500, headers=c, mimetype="application/json")
-        mo_record_id = mo_r.json()["id"]
-
-        # 4. Create line items
-        for item in items:
-            sku_id = item.get("skuRecordId") or item.get("recordId", "")
-            li_r = req_lib.post(
-                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}",
+        if _bao_orders_on():
+            # BAO makes the document and its lines, numbers it, and copies it into Airtable.
+            _b = _bao("POST", "/documents", {
+                "kind": "sales_order" if order_type == "Sales Order" else "quote",
+                "customer_rec": cust_id, "approve": order_type == "Sales Order",
+                "date": today_str, "expiry": expiry_str or None,
+                "po_number": po_number or None, "notes_customer": notes or None,
+                "snapshot": {"org": org_name, "contact": contact_name, "email": email, "phone": phone,
+                             "addr1": address1, "addr2": _snap_addr2},
+                "lines": [{"sku_rec": it.get("skuRecordId") or it.get("recordId", ""), "qty": int(it["qty"]),
+                           "unit_price": float(it["unitPrice"])} for it in items],
+            }, timeout=90)
+            mo_record_id = _b["rec"]
+            order_id_str = _b["order_id"]
+            quote_number = _b["doc"]
+        else:
+            mo_r = req_lib.post(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}",
                 headers={**at_headers(token), "Content-Type": "application/json"},
-                json={"fields": {
-                    "Manual Order":               [mo_record_id],
-                    "Product SKU":                [sku_id],
-                    "Qty.":                       int(item["qty"]),
-                    "Confirmed Unit Price":       float(item["unitPrice"]),
-                    "Confirmed Adj. Unit Price":  float(item["unitPrice"]),
-                }},
+                json=mo_body,
                 timeout=15,
             )
-            if not li_r.ok:
+            if not mo_r.ok:
                 err_detail = ""
-                try: err_detail = li_r.json()
-                except Exception: err_detail = li_r.text
-                print(f"[create_quote] line item creation failed {li_r.status_code}: {err_detail} | item={item}")
-            li_r.raise_for_status()
+                try: err_detail = mo_r.json()
+                except Exception: err_detail = mo_r.text
+                print(f"[create_quote] MO creation failed {mo_r.status_code}: {err_detail}")
+                return Response(json.dumps({"error": f"Order creation failed ({mo_r.status_code}): {err_detail}"}),
+                                status=500, headers=c, mimetype="application/json")
+            mo_record_id = mo_r.json()["id"]
 
-        # 4b. All line items in — now approve the SO so it enters the
-        # Ready for ShipStation view complete. (Quotes stay status-less.)
-        if order_type == "Sales Order":
-            appr_r = req_lib.patch(
-                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{mo_record_id}",
-                headers={**at_headers(token), "Content-Type": "application/json"},
-                json={"fields": {"Sales Order Status": "Approved"}},
-                timeout=15,
-            )
-            if not appr_r.ok:
-                print(f"[create_quote] SO approve patch failed {appr_r.status_code}: {appr_r.text[:200]}")
-            appr_r.raise_for_status()
+            # 4. Create line items
+            for item in items:
+                sku_id = item.get("skuRecordId") or item.get("recordId", "")
+                li_r = req_lib.post(
+                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}",
+                    headers={**at_headers(token), "Content-Type": "application/json"},
+                    json={"fields": {
+                        "Manual Order":               [mo_record_id],
+                        "Product SKU":                [sku_id],
+                        "Qty.":                       int(item["qty"]),
+                        "Confirmed Unit Price":       float(item["unitPrice"]),
+                        "Confirmed Adj. Unit Price":  float(item["unitPrice"]),
+                    }},
+                    timeout=15,
+                )
+                if not li_r.ok:
+                    err_detail = ""
+                    try: err_detail = li_r.json()
+                    except Exception: err_detail = li_r.text
+                    print(f"[create_quote] line item creation failed {li_r.status_code}: {err_detail} | item={item}")
+                li_r.raise_for_status()
+
+            # 4b. All line items in — now approve the SO so it enters the
+            # Ready for ShipStation view complete. (Quotes stay status-less.)
+            if order_type == "Sales Order":
+                appr_r = req_lib.patch(
+                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{mo_record_id}",
+                    headers={**at_headers(token), "Content-Type": "application/json"},
+                    json={"fields": {"Sales Order Status": "Approved"}},
+                    timeout=15,
+                )
+                if not appr_r.ok:
+                    print(f"[create_quote] SO approve patch failed {appr_r.status_code}: {appr_r.text[:200]}")
+                appr_r.raise_for_status()
 
         # 5. Upload PO document to Airtable if provided
         pdf_b64  = (data.get("pdfBase64") or "").strip()
@@ -7735,6 +7784,12 @@ def update_quote(record_id):
             _reprice_err = _reprice_items_or_error(items, read_token, customer_id=_pu.get("customer_id", ""))
             if _reprice_err:
                 return Response(json.dumps({"error": _reprice_err}), status=400, headers=c, mimetype="application/json")
+
+        if _bao_orders_on():
+            _bao("PUT", f"/documents/{record_id}/lines", {"lines": [
+                {"sku_rec": item["skuRecordId"], "qty": int(item["qty"]), "unit_price": float(item["unitPrice"])} for item in items]}, timeout=90)
+            _bao("PATCH", f"/documents/{record_id}", {"notes_customer": notes})
+            return Response(json.dumps({"success": True}), headers=c, mimetype="application/json")
 
         # Delete existing line items in batches of 10 (Airtable limit)
         existing_li_ids = mo_fields.get("MO Line Items", [])
@@ -7869,53 +7924,76 @@ def accept_quote(record_id):
         else:
             _b_addr2 = mo_fields.get("Snapshot Addr 2", "")
 
-        so_body = {
-            "fields": {
-                "Order Type":         "Sales Order",
-                "Order ID":           order_id_str,
-                "Date":               date_str,
-                "Sales Order Status": "Pending",
-                "Snapshot Org":       _b_org,
-                "Snapshot Contact":   _b_name,
-                "Snapshot Email":     _b_email,
-                "Snapshot Phone":     _b_phone,
-                "Snapshot Addr 1":    _b_addr1,
-                "Snapshot Addr 2":    _b_addr2,
+        _ship_note = ""
+        if shipping_obj:
+            _ship_note = "Ship To: {org} {name}, {addr1}{addr2}, {city}, {state} {zip}".format(
+                org   = shipping_obj.get("org", ""),
+                name  = shipping_obj.get("name", ""),
+                addr1 = shipping_obj.get("addr1", ""),
+                addr2 = f", {shipping_obj['addr2']}" if shipping_obj.get("addr2") else "",
+                city  = shipping_obj.get("city", ""),
+                state = shipping_obj.get("state", ""),
+                zip   = shipping_obj.get("zip", ""),
+            ).strip()
+        if _bao_orders_on():
+            # BAO copies the lines at their locked prices, marks the quote Approved and
+            # approves the sales order once the lines exist; the ship-to goes in its notes.
+            _b = _bao("POST", f"/documents/{record_id}/accept", {
+                "po_number": po_override or None,
+                "snapshot": {"org": _b_org, "contact": _b_name, "email": _b_email, "phone": _b_phone,
+                             "addr1": _b_addr1, "addr2": _b_addr2},
+                "notes_append": _ship_note or None,
+            }, timeout=120)
+            so_record_id = _b["rec"]
+            so_number    = _b["doc"]
+        else:
+            so_body = {
+                "fields": {
+                    "Order Type":         "Sales Order",
+                    "Order ID":           order_id_str,
+                    "Date":               date_str,
+                    "Sales Order Status": "Pending",
+                    "Snapshot Org":       _b_org,
+                    "Snapshot Contact":   _b_name,
+                    "Snapshot Email":     _b_email,
+                    "Snapshot Phone":     _b_phone,
+                    "Snapshot Addr 1":    _b_addr1,
+                    "Snapshot Addr 2":    _b_addr2,
+                }
             }
-        }
-        if customer_ids:
-            so_body["fields"]["Customer"] = customer_ids
-        if po_number:
-            so_body["fields"]["Purchase Order #"] = po_number
-        if notes:
-            so_body["fields"]["Notes from Customer"] = notes
+            if customer_ids:
+                so_body["fields"]["Customer"] = customer_ids
+            if po_number:
+                so_body["fields"]["Purchase Order #"] = po_number
+            if notes:
+                so_body["fields"]["Notes from Customer"] = notes
 
-        so_r = req_lib.post(
-            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}",
-            headers={**at_headers(token), "Content-Type": "application/json"},
-            json=so_body,
-            timeout=15,
-        )
-        if not so_r.ok:
-            try:
-                at_err = so_r.json()
-            except Exception:
-                at_err = so_r.text[:500]
-            return Response(json.dumps({"error": f"SO create failed ({so_r.status_code}): {at_err}"}),
-                            status=500, headers=c, mimetype="application/json")
-        so_record_id = so_r.json()["id"]
+            so_r = req_lib.post(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}",
+                headers={**at_headers(token), "Content-Type": "application/json"},
+                json=so_body,
+                timeout=15,
+            )
+            if not so_r.ok:
+                try:
+                    at_err = so_r.json()
+                except Exception:
+                    at_err = so_r.text[:500]
+                return Response(json.dumps({"error": f"SO create failed ({so_r.status_code}): {at_err}"}),
+                                status=500, headers=c, mimetype="application/json")
+            so_record_id = so_r.json()["id"]
 
-        # PATCH QU to Approved immediately after SO is confirmed created.
-        # Doing this early (before line items / email) ensures the quote is
-        # marked accepted if-and-only-if the SO exists. Line items and email
-        # are non-fatal and can recover, but a missing SO with an accepted QU
-        # is the worst failure mode.
-        req_lib.patch(
-            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{record_id}",
-            headers={**at_headers(token), "Content-Type": "application/json"},
-            json={"fields": {"Quote Status": "Approved"}},
-            timeout=15,
-        )
+            # PATCH QU to Approved immediately after SO is confirmed created.
+            # Doing this early (before line items / email) ensures the quote is
+            # marked accepted if-and-only-if the SO exists. Line items and email
+            # are non-fatal and can recover, but a missing SO with an accepted QU
+            # is the worst failure mode.
+            req_lib.patch(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{record_id}",
+                headers={**at_headers(token), "Content-Type": "application/json"},
+                json={"fields": {"Quote Status": "Approved"}},
+                timeout=15,
+            )
 
         # Upload PO document to SO record if provided
         if pdf_b64:
@@ -7959,67 +8037,68 @@ def accept_quote(record_id):
                 except Exception as cust_err:
                     print(f"[accept_quote] customer update failed: {cust_err}")
 
-        # Add ship-to to SO notes if different from billing
-        if shipping_obj:
-            ship_note = "Ship To: {org} {name}, {addr1}{addr2}, {city}, {state} {zip}".format(
-                org   = shipping_obj.get("org", ""),
-                name  = shipping_obj.get("name", ""),
-                addr1 = shipping_obj.get("addr1", ""),
-                addr2 = f", {shipping_obj['addr2']}" if shipping_obj.get("addr2") else "",
-                city  = shipping_obj.get("city", ""),
-                state = shipping_obj.get("state", ""),
-                zip   = shipping_obj.get("zip", ""),
-            ).strip()
-            try:
-                req_lib.patch(
-                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{so_record_id}",
+        if not _bao_orders_on():
+            # Add ship-to to SO notes if different from billing
+            if shipping_obj:
+                ship_note = "Ship To: {org} {name}, {addr1}{addr2}, {city}, {state} {zip}".format(
+                    org   = shipping_obj.get("org", ""),
+                    name  = shipping_obj.get("name", ""),
+                    addr1 = shipping_obj.get("addr1", ""),
+                    addr2 = f", {shipping_obj['addr2']}" if shipping_obj.get("addr2") else "",
+                    city  = shipping_obj.get("city", ""),
+                    state = shipping_obj.get("state", ""),
+                    zip   = shipping_obj.get("zip", ""),
+                ).strip()
+                try:
+                    req_lib.patch(
+                        f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{so_record_id}",
+                        headers={**at_headers(token), "Content-Type": "application/json"},
+                        json={"fields": {"Notes from Customer": ship_note}},
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+
+            # Copy line items from QU to SO
+            # Use the MO Line Items IDs already on the quote record (formula query doesn't work
+            # because ARRAYJOIN on linked records returns display names, not record IDs)
+            li_ids = mo_fields.get("MO Line Items", [])
+            for li_id in li_ids:
+                li_r = req_lib.get(
+                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}/{li_id}",
+                    headers=at_headers(read_token), timeout=10,
+                )
+                if li_r.status_code != 200:
+                    print(f"[accept_quote] could not fetch line item {li_id}: {li_r.status_code}")
+                    continue
+                lf = li_r.json().get("fields", {})
+                # Adj. Unit Price is a formula — use Confirmed Unit Price if set, else Unit Price lookup
+                price = lf.get("Confirmed Unit Price") or (lf.get("Unit Price") or [None])[0] or 0
+                new_li = req_lib.post(
+                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}",
                     headers={**at_headers(token), "Content-Type": "application/json"},
-                    json={"fields": {"Notes from Customer": ship_note}},
+                    json={"fields": {
+                        "Manual Order":              [so_record_id],
+                        "Product SKU":               lf.get("Product SKU", []),
+                        "Qty.":                      lf.get("Qty.", 0),
+                        "Confirmed Unit Price":      float(price),
+                        "Confirmed Adj. Unit Price": float(price),
+                    }},
                     timeout=15,
                 )
-            except Exception:
-                pass
+                if not new_li.ok:
+                    print(f"[accept_quote] line item copy failed {new_li.status_code}: {new_li.text[:200]}")
 
-        # Copy line items from QU to SO
-        # Use the MO Line Items IDs already on the quote record (formula query doesn't work
-        # because ARRAYJOIN on linked records returns display names, not record IDs)
-        li_ids = mo_fields.get("MO Line Items", [])
-        for li_id in li_ids:
-            li_r = req_lib.get(
-                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}/{li_id}",
-                headers=at_headers(read_token), timeout=10,
-            )
-            if li_r.status_code != 200:
-                print(f"[accept_quote] could not fetch line item {li_id}: {li_r.status_code}")
-                continue
-            lf = li_r.json().get("fields", {})
-            # Adj. Unit Price is a formula — use Confirmed Unit Price if set, else Unit Price lookup
-            price = lf.get("Confirmed Unit Price") or (lf.get("Unit Price") or [None])[0] or 0
-            new_li = req_lib.post(
-                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MO_LINE_ITEMS_TABLE_ID}",
+            # All line items copied — approve the SO so it enters the
+            # Ready for ShipStation view complete.
+            appr_r = req_lib.patch(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{so_record_id}",
                 headers={**at_headers(token), "Content-Type": "application/json"},
-                json={"fields": {
-                    "Manual Order":              [so_record_id],
-                    "Product SKU":               lf.get("Product SKU", []),
-                    "Qty.":                      lf.get("Qty.", 0),
-                    "Confirmed Unit Price":      float(price),
-                    "Confirmed Adj. Unit Price": float(price),
-                }},
+                json={"fields": {"Sales Order Status": "Approved"}},
                 timeout=15,
             )
-            if not new_li.ok:
-                print(f"[accept_quote] line item copy failed {new_li.status_code}: {new_li.text[:200]}")
-
-        # All line items copied — approve the SO so it enters the
-        # Ready for ShipStation view complete.
-        appr_r = req_lib.patch(
-            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{so_record_id}",
-            headers={**at_headers(token), "Content-Type": "application/json"},
-            json={"fields": {"Sales Order Status": "Approved"}},
-            timeout=15,
-        )
-        if not appr_r.ok:
-            print(f"[accept_quote] SO approve patch failed {appr_r.status_code}: {appr_r.text[:200]}")
+            if not appr_r.ok:
+                print(f"[accept_quote] SO approve patch failed {appr_r.status_code}: {appr_r.text[:200]}")
 
         # Send confirmation email
         to_email = ""
@@ -10214,15 +10293,27 @@ def department_order_create(user):
     if _reprice_err:
         return Response(json.dumps({"error": _reprice_err}), status=400, headers=c, mimetype="application/json")
 
+    # 2. Get customer ID from session
+    customer_id = user.get("customer_id") or user.get("customerId", "")
+
+    if _bao_orders_on():
+        try:
+            _b = _bao("POST", "/documents", {
+                "kind": "sales_order", "customer_rec": customer_id, "approve": True,
+                "officer_name": officer_name, "badge_number": badge_num or None,
+                "lines": [{"sku_rec": li["sku_record_id"], "qty": int(li["qty"]), "unit_price": float(li["unit_price"])} for li in line_items],
+            }, timeout=90)
+            return Response(json.dumps({"ok": True, "record_id": _b["rec"], "order_id": _b["doc"]}),
+                            headers=c, mimetype="application/json")
+        except Exception as e:
+            return Response(json.dumps({"error": f"Order create failed: {e}"}), status=500, headers=c, mimetype="application/json")
+
     # 1. Generate order ID
     try:
         order_id = _next_order_id(read_token)
     except Exception as e:
         return Response(json.dumps({"error": f"Order ID generation failed: {e}"}),
                         status=500, headers=c, mimetype="application/json")
-
-    # 2. Get customer ID from session
-    customer_id = user.get("customer_id") or user.get("customerId", "")
 
     import datetime as _dt_dept
     today = _dt_dept.date.today().isoformat()
@@ -11511,6 +11602,13 @@ def portal_duplicate_quote(user, record_id):
 
         li_ids = fields.get("MO Line Items", [])
 
+        if _bao_orders_on():
+            _b = _bao("POST", f"/documents/{record_id}/duplicate", {}, timeout=90)
+            _QUOTES_CACHE.pop(customer_id, None)
+            _ORDERS_CACHE.pop(customer_id, None)
+            return Response(json.dumps({"success": True, "quoteNumber": _b["doc"], "recordId": _b["rec"]}),
+                            headers=c, mimetype="application/json")
+
         # Get next order ID
         order_id_str = _next_order_id(read_token)
         quote_number = f"QU-{order_id_str}"
@@ -11615,13 +11713,16 @@ def portal_hide_quote(user, record_id):
         if customer_id not in cust_ids:
             return Response(json.dumps({"error": "Quote not found"}), status=404,
                             headers=c, mimetype="application/json")
-        pr = req_lib.patch(
-            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{record_id}",
-            headers={**at_headers(token), "Content-Type": "application/json"},
-            json={"fields": {"Hidden from Customer": True}},
-            timeout=10,
-        )
-        pr.raise_for_status()
+        if _bao_orders_on():
+            _bao("PATCH", f"/documents/{record_id}", {"hidden": True})
+        else:
+            pr = req_lib.patch(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{record_id}",
+                headers={**at_headers(token), "Content-Type": "application/json"},
+                json={"fields": {"Hidden from Customer": True}},
+                timeout=10,
+            )
+            pr.raise_for_status()
         _QUOTES_CACHE.pop(customer_id, None)
         _ORDERS_CACHE.pop(customer_id, None)
         return Response(json.dumps({"ok": True}), headers=c, mimetype="application/json")
@@ -13984,6 +14085,8 @@ def portal_admin_convert_to_invoice(record_id):
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type",
                                      "Access-Control-Allow-Methods": "POST"})
     c = cors()
+    if _bao_orders_on():
+        return _bao_refused(c)
     if not check_admin_session(request):
         return Response(json.dumps({"error": "Unauthorized"}), status=401, headers=c, mimetype="application/json")
     try:
@@ -14630,6 +14733,8 @@ def admin_convert_to_invoice(record_id):
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type",
                                      "Access-Control-Allow-Methods": "POST"})
     c = cors()
+    if _bao_orders_on():
+        return _bao_refused(c)
     if not check_admin_session(request):
         return Response(json.dumps({"error": "Unauthorized"}), status=401, headers=c, mimetype="application/json")
     try:
@@ -15405,6 +15510,8 @@ def admin_create_stripe_invoices(record_id):
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type",
                                      "Access-Control-Allow-Methods": "POST"})
     c = cors()
+    if _bao_orders_on():
+        return _bao_refused(c)
     if not check_admin_session(request):
         return Response(json.dumps({"error": "Unauthorized"}), status=401, headers=c, mimetype="application/json")
     try:
@@ -15747,6 +15854,8 @@ def admin_void_stripe_invoices(record_id):
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type",
                                      "Access-Control-Allow-Methods": "POST"})
     c = cors()
+    if _bao_orders_on():
+        return _bao_refused(c)
     if not check_admin_session(request):
         return Response(json.dumps({"error": "Unauthorized"}), status=401, headers=c, mimetype="application/json")
     try:
@@ -15775,6 +15884,8 @@ def admin_void_stripe_invoices(record_id):
 def admin_mark_invoice_paid_check(record_id):
     """Mark an invoice as paid by check — writes Check #, Check Date, Check Payment Amount."""
     c = cors()
+    if _bao_orders_on():
+        return _bao_refused(c)
     if not check_admin_session(request):
         return Response(json.dumps({"error": "Unauthorized"}), status=401, headers=c, mimetype="application/json")
     body = request.get_json() or {}
@@ -15971,6 +16082,8 @@ def admin_edit_invoice(record_id):
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type",
                                      "Access-Control-Allow-Methods": "PATCH"})
     c = cors()
+    if _bao_orders_on():
+        return _bao_refused(c)
     if not check_admin_session(request):
         return Response(json.dumps({"error": "Unauthorized"}), status=401, headers=c, mimetype="application/json")
     try:
@@ -18391,6 +18504,20 @@ def pd_order_create():
     read_token  = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
 
+    if _bao_orders_on():
+        try:
+            _b = _bao("POST", "/documents", {
+                "kind": "pd_order", "customer_rec": department_id, "approve": True,
+                "officer_name": officer_name, "badge": badge_num or None,
+                "officer_portion": officer_portion, "department_portion": department_portion,
+                "officer_payment_method": officer_payment_method, "production_status": "Not Started",
+                "lines": [{"sku_rec": li["sku_record_id"], "qty": int(li["qty"]), "unit_price": float(li["unit_price"])} for li in line_items],
+            }, timeout=90)
+            return Response(json.dumps({"ok": True, "record_id": _b["rec"], "order_id": f"SO-{_b['order_id']}"}),
+                            headers=c, mimetype="application/json")
+        except Exception as e:
+            return Response(json.dumps({"error": f"MO create failed: {e}"}), status=500, headers=c, mimetype="application/json")
+
     # 1. Auto-generate Order ID (shared SO-#### sequence with other manual orders)
     try:
         order_id = _next_order_id(read_token)   # plain number, e.g. "0446"
@@ -19356,7 +19483,7 @@ def _wps_create_draft(month_str):
     sku_ids = _wps_service_sku_ids()
     read_token  = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
-    order_id = _next_order_id(read_token)
+    order_id = "" if _bao_orders_on() else _next_order_id(read_token)
     from datetime import datetime as _dt, timezone as _tz
     today = _dt.now(_tz.utc).date().isoformat()
     notes = (f"WPS monthly fulfillment invoice — orders SHIPPED {month_str} from the WPS Nexus store "
@@ -19404,6 +19531,14 @@ def _wps_create_draft(month_str):
             if note:
                 line += f" | SS-NOTE: {note}"
         notes += line
+    if _bao_orders_on():
+        _b = _bao("POST", "/documents", {
+            "kind": "invoice", "customer_rec": WPS_CUSTOMER_RECORD_ID, "status": "Draft", "hidden": True, "date": today,
+            "po_number": _wps_po_number(month_str), "notes_internal": notes,
+            "lines": [{"sku_rec": sku_ids[ln["bucket"]], "qty": int(ln["qty"]), "unit_price": float(ln["unit_price"])} for ln in lines],
+        }, timeout=90)
+        print(f"[wps-ful] created {_b['doc']} for {month_str} through BAO: ${comp['total']:.2f}")
+        return {"created": True, "record_id": _b["rec"], "inv_number": _b["doc"], "total": comp["total"]}
     mo_resp = req_lib.post(
         f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}",
         headers={**at_headers(write_token), "Content-Type": "application/json"},
@@ -19637,7 +19772,7 @@ def _fattac_create_draft(month_str):
     sku_ids = _fattac_service_sku_ids()
     read_token  = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
-    order_id = _next_order_id(read_token)
+    order_id = "" if _bao_orders_on() else _next_order_id(read_token)
     from datetime import datetime as _dt, timezone as _tz
     today = _dt.now(_tz.utc).date().isoformat()
     notes = (f"FATTAC monthly fulfillment invoice — belt orders SHIPPED {month_str} from FATTAC "
@@ -19646,6 +19781,14 @@ def _fattac_create_draft(month_str):
              f"before approval. Auto-generated {today}.")
     if comp["unknown"]:
         notes += f" WARNING: {len(comp['unknown'])} belt-named items could not be classified and were NOT billed — review detail."
+    if _bao_orders_on():
+        _b = _bao("POST", "/documents", {
+            "kind": "invoice", "customer_rec": FATTAC_CUSTOMER_RECORD_ID, "status": "Draft", "hidden": True, "date": today,
+            "po_number": _fattac_po_number(month_str), "notes_internal": notes,
+            "lines": [{"sku_rec": sku_ids[ln["bucket"]], "qty": int(ln["qty"]), "unit_price": float(ln["unit_price"])} for ln in comp["lines"]],
+        }, timeout=90)
+        print(f"[fattac-ful] created {_b['doc']} for {month_str} through BAO: ${comp['total_before_returns']:.2f}")
+        return {"created": True, "record_id": _b["rec"], "inv_number": _b["doc"], "total": comp["total_before_returns"]}
     mo_resp = req_lib.post(
         f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}",
         headers={**at_headers(write_token), "Content-Type": "application/json"},
@@ -19946,6 +20089,11 @@ def admin_fulfillment_approve(record_id):
             return Response(json.dumps({"error": f"{len(pending)} exchange belt(s) still need a product assigned",
                                         "pending_exchanges": len(pending)}),
                             status=409, headers=c, mimetype="application/json")
+        if _bao_orders_on():
+            # BAO approves it and makes the Stripe pair itself (the Airtable
+            # "Invoice Link Generator" is off once BAO writes these).
+            _bao("POST", f"/documents/{record_id}/approve-draft", {}, timeout=120)
+            return Response(json.dumps({"ok": True}), headers=c, mimetype="application/json")
         r = req_lib.patch(
             f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{MANUAL_ORDERS_TABLE_ID}/{record_id}",
             headers={**at_headers(RETURNS_WRITE_TOKEN), "Content-Type": "application/json"},
