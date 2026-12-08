@@ -4239,9 +4239,13 @@ def return_label_pdf(record_id):
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response("Not configured", status=500)
     try:
+        # Read with the app's read-token chain: RETURNS_WRITE_TOKEN is
+        # write-scoped and 403s on GETs, which made every link "not found"
+        # (Patty 2026-12-08).
+        read_token = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
         r = req_lib.get(
             f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
-            headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
+            headers={"Authorization": f"Bearer {read_token}"},
             timeout=10,
         )
         if r.status_code != 200:
