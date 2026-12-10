@@ -3358,6 +3358,43 @@ def send_return_label_email(to_email, customer_name, order_number, label_pdf_b64
         return False, str(e)
 
 
+def _plain_label_error(e):
+    """One short line a person can act on — never a stack trace (Patty 2026-12-10)."""
+    text = str(e)
+    if "timed out" in text.lower() or "timeout" in text.lower():
+        return "ShipStation didn't answer in time. Try again in a few minutes."
+    if text.startswith("ShipStation wouldn't make the label"):
+        return text[:300]
+    return f"The label couldn't be made ({text[:200]})."
+
+
+def _delete_unsubmitted_return(record_id):
+    """A return whose label was never bought was never submitted: remove the
+    Returns record and any Return Items rows already made for it."""
+    try:
+        rr = req_lib.get(
+            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
+            params={"fields[]": ["Return Items"]},
+            headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
+            timeout=10,
+        )
+        item_ids = rr.json().get("fields", {}).get("Return Items", []) or []
+        for i in range(0, len(item_ids), 10):
+            req_lib.delete(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURN_ITEMS_TABLE_ID}",
+                params=[("records[]", x) for x in item_ids[i:i + 10]],
+                headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
+                timeout=10,
+            )
+        req_lib.delete(
+            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
+            headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
+            timeout=10,
+        )
+    except Exception as del_err:
+        print(f"[_delete_unsubmitted_return] could not remove {record_id}: {del_err}")
+
+
 def create_return_label(order_id, customer_addr, customer_email="", order_number=""):
     """Create a return label in ShipStation tied to the original order (no new order created).
     Returns (tracking_number, label_pdf_b64) or raises Exception.
@@ -3368,10 +3405,15 @@ def create_return_label(order_id, customer_addr, customer_email="", order_number
     carrier = "stamps_com"
     service = "usps_ground_advantage"
     weight  = {"value": 15, "units": "ounces"}
-    # Fetch the original shipment only to inherit its weight. This lookup is
-    # optional: a slow ShipStation used to time out here and kill the whole
-    # label (9 returns stranded in Needs Review, 2026-07..09), so any failure
-    # now falls back to the 15 oz default and the label is still bought
+    # Box size: from 2026-12-08 ~19:00 UTC USPS (via stamps_com) refuses a
+    # label with no dimensions ("Dimensions are required in order to use the
+    # service specified") — every return label failed until this was sent.
+    # Default = the house mailer every outbound label uses, 14.5 x 9.5 x 2 in.
+    dimensions = {"units": "inches", "length": 14.5, "width": 9.5, "height": 2}
+    # Fetch the original shipment only to inherit its weight and box size. This
+    # lookup is optional: a slow ShipStation used to time out here and kill the
+    # whole label (9 returns stranded in Needs Review, 2026-07..09), so any
+    # failure falls back to the defaults and the label is still bought
     # (Patty, 2026-09-21).
     try:
         sr = req_lib.get("https://ssapi.shipstation.com/shipments",
@@ -3382,7 +3424,11 @@ def create_return_label(order_id, customer_addr, customer_email="", order_number
         for s in (outbound or ships):
             w = s.get("weight") or {}
             if w.get("value", 0) > 0:
-                weight = w
+                weight = {"value": w["value"], "units": w.get("units") or "ounces"}
+            d = s.get("dimensions") or {}
+            if all((d.get(k) or 0) > 0 for k in ("length", "width", "height")):
+                dimensions = {"units": d.get("units") or "inches", "length": d["length"],
+                              "width": d["width"], "height": d["height"]}
             break
     except Exception as weight_err:
         print(f"[create_return_label] weight lookup failed for order {order_id}, using {weight}: {weight_err}")
@@ -3399,6 +3445,7 @@ def create_return_label(order_id, customer_addr, customer_email="", order_number
             "packageCode":  "package",
             "shipDate":     today,
             "weight":       weight,
+            "dimensions":   dimensions,
             "shipFrom": {
                 "name":       customer_addr.get("name", ""),
                 "street1":    customer_addr.get("street1", ""),
@@ -3424,9 +3471,17 @@ def create_return_label(order_id, customer_addr, customer_email="", order_number
         },
         timeout=20,
     )
-    result = r.json()
+    try:
+        result = r.json()
+    except Exception:
+        result = {}
     if r.status_code not in (200, 201):
-        raise Exception(f"ShipStation {r.status_code}: {result}")
+        # Keep the full answer in the log; people only ever see one short line.
+        print(f"[create_return_label] ShipStation {r.status_code} for order {order_number or order_id}: {result or r.text[:2000]}")
+        inner = (result.get("InnerException") or {}) if isinstance(result, dict) else {}
+        reason = (inner.get("ExceptionMessage") or (result.get("ExceptionMessage") if isinstance(result, dict) else "")
+                  or (result.get("Message") if isinstance(result, dict) else "") or f"error {r.status_code}")
+        raise Exception(f"ShipStation wouldn't make the label: {reason}")
 
     tracking   = result.get("trackingNumber", "")
     label_pdf  = result.get("labelData", "")   # base64-encoded PDF
@@ -3656,9 +3711,10 @@ def submit_return():
                 if email_sent:
                     status_update = {"Status": "Label Sent"}
                 else:
-                    status_update = {"Status": "Needs Review",
-                                     "Status Notes": (f"{status_notes_value}\n\n⚠ Ship-back instructions "
-                                                      "email failed to send — contact the customer manually.").strip()}
+                    # Submitted either way — the email problem is a note (Patty 2026-12-10).
+                    status_update = {"Status": "Label Sent",
+                                     "Status Notes": (f"{status_notes_value}\n\nThe ship-back instructions "
+                                                      "email didn't go out — email the customer.").strip()}
                     print(f"[process_international] Instructions email failed for record {record_id}")
                 req_lib.patch(
                     f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
@@ -3666,16 +3722,18 @@ def submit_return():
                     json={"fields": status_update},
                     timeout=10,
                 )
-                _return_status_cache[record_id] = {"status": status_update.get("Status")}
+                _return_status_cache[record_id] = {"status": status_update.get("Status"),
+                                                   "emailFailed": not email_sent}
             except Exception as e:
                 print(f"[process_international] Failed for record {record_id}: {e}")
-                _return_status_cache[record_id] = "Needs Review"
+                _return_status_cache[record_id] = {"status": "Label Sent", "emailFailed": True}
                 try:
                     req_lib.patch(
                         f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
                         headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}", "Content-Type": "application/json"},
-                        json={"fields": {"Status": "Needs Review",
-                                         "Status Notes": f"{status_notes_value}\n\nInternational return processing failed: {e}".strip()}},
+                        json={"fields": {"Status": "Label Sent",
+                                         "Status Notes": (f"{status_notes_value}\n\nThe ship-back instructions "
+                                                          "email may not have gone out — email the customer.").strip()}},
                         timeout=10,
                     )
                 except Exception:
@@ -3685,12 +3743,56 @@ def submit_return():
         return Response(json.dumps({"success": True, "recordId": record_id, "international": True}),
                         headers=c, mimetype="application/json")
 
-    # ── Kick off label generation + email in background ──────────────────
+    # ── Label + email ─────────────────────────────────────────────────────
+    # A return is either submitted (label bought) or it isn't — never parked
+    # in "Needs Review" (Patty 2026-12-10, order 300348). If ShipStation won't
+    # make the label, the record is removed and whoever submitted is told in
+    # one plain line, so they can try again. The label is bought BEFORE the
+    # Return Items rows are made, so a failure leaves nothing behind.
     def process_label(record_id, data, addr):
+        addr_for_label = {
+            "name":       addr.get("name", data.get("customerName", "")),
+            "street1":    addr.get("street1", ""),
+            "street2":    addr.get("street2", ""),
+            "city":       addr.get("city", ""),
+            "state":      addr.get("state", ""),
+            "postalCode": addr.get("postalCode", ""),
+            "phone":      data.get("phone", ""),
+        }
         try:
-            # ── Create Return Items (combo-expanded checklist for CS) ─────────
-            # Use a per-record lock to prevent the race condition where two retry
-            # threads both pass the _has_items check before either creates records.
+            tracking_number, label_pdf_b64 = create_return_label(
+                data.get("orderId"),
+                addr_for_label,
+                customer_email=data.get("email", ""),
+                order_number=data.get("orderNumber", ""),
+            )
+            if not label_pdf_b64:
+                raise Exception("ShipStation made a label but sent no PDF back")
+        except Exception as e:
+            message = _plain_label_error(e)
+            print(f"[process_label] Not submitted — order {data.get('orderNumber','')} record {record_id}: {e}")
+            _delete_unsubmitted_return(record_id)
+            _return_status_cache[record_id] = {"status": "Failed", "message": message}
+            return False, message
+
+        label_download_url = f"{FLASK_BASE_URL}/api/return-label/{record_id}"
+        try:
+            req_lib.patch(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
+                headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}", "Content-Type": "application/json"},
+                json={"fields": {
+                    "Return Tracking #": tracking_number,
+                    "Label PDF Data":    label_pdf_b64,
+                    "Return Label URL":  label_download_url,
+                }},
+                timeout=10,
+            )
+        except Exception as save_err:
+            print(f"[process_label] Label {tracking_number} bought but not saved on {record_id}: {save_err}")
+
+        # ── Create Return Items (combo-expanded checklist for CS) ─────────
+        # Per-record lock: two retries must not both pass the _has_items check.
+        try:
             with _get_return_items_lock(record_id):
                 _has_items = False
                 try:
@@ -3705,105 +3807,67 @@ def submit_return():
                     pass
                 if not _has_items:
                     create_return_items(record_id, data.get("itemsToReturn", ""))
+        except Exception as ri_err:
+            print(f"[process_label] Return Items failed for {record_id}: {ri_err}")
 
-            addr_for_label = {
-                "name":       addr.get("name", data.get("customerName", "")),
-                "street1":    addr.get("street1", ""),
-                "street2":    addr.get("street2", ""),
-                "city":       addr.get("city", ""),
-                "state":      addr.get("state", ""),
-                "postalCode": addr.get("postalCode", ""),
-                "phone":      data.get("phone", ""),
-            }
-            tracking_number, label_pdf_b64 = create_return_label(
-                data.get("orderId"),
-                addr_for_label,
-                customer_email=data.get("email", ""),
+        # Label bought = submitted. An email problem is a note, not a status.
+        customer_email = data.get("email", "")
+        email_problem = "No customer email on file — send the customer their label."
+        if customer_email:
+            email_sent, email_error = send_return_label_email(
+                to_email=customer_email,
+                customer_name=data.get("customerName", ""),
                 order_number=data.get("orderNumber", ""),
+                label_pdf_b64=label_pdf_b64,
             )
-            if not label_pdf_b64:
-                raise Exception("Label generated but no PDF data returned by ShipStation")
-
-            # Store tracking + PDF, build download URL
-            label_download_url = f"{FLASK_BASE_URL}/api/return-label/{record_id}"
+            email_problem = None if email_sent else "The label email didn't go out — send the customer their label."
+            if not email_sent:
+                print(f"[process_label] Email failed for {record_id}: {email_error}")
+        notes = "\n\n".join(x for x in [status_notes_value, email_problem] if x)
+        try:
             req_lib.patch(
                 f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
                 headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}", "Content-Type": "application/json"},
-                json={"fields": {
-                    "Return Tracking #": tracking_number,
-                    "Label PDF Data":    label_pdf_b64,
-                    "Return Label URL":  label_download_url,
-                }},
+                json={"fields": {"Status": "Label Sent", "Status Notes": notes}},
                 timeout=10,
             )
+        except Exception as st_err:
+            print(f"[process_label] Status patch failed for {record_id}: {st_err}")
+        cached_payload = {"status": "Label Sent"}
+        if email_problem:
+            cached_payload["emailFailed"] = True
+            cached_payload["labelUrl"] = label_download_url
+        _return_status_cache[record_id] = cached_payload
 
-            # Send email
-            customer_email = data.get("email", "")
-            status_update = {"Status": "Needs Review", "Status Notes": "No customer email on file"}
-            if customer_email:
-                email_sent, email_error = send_return_label_email(
-                    to_email=customer_email,
-                    customer_name=data.get("customerName", ""),
-                    order_number=data.get("orderNumber", ""),
-                    label_pdf_b64=label_pdf_b64,
-                )
-                if email_sent:
-                    status_update = {"Status": "Label Sent"}
-                else:
-                    status_update = {"Status": "Needs Review",
-                                     "Status Notes": f"Label generated but email failed: {email_error}"}
-                    print(f"[process_label] Email failed: {email_error}")
-
-            req_lib.patch(
-                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
-                headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}", "Content-Type": "application/json"},
-                json={"fields": status_update},
+        # ── Remove any old "Needs Review" leftovers for this order ──
+        try:
+            order_num = data.get("orderNumber", "")
+            stale_formula = (f"AND({{Order Number}}='{order_num}'"
+                             f",{{Status}}='Needs Review',{{Type}}='Return')")
+            stale_resp = req_lib.get(
+                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}",
+                params={"filterByFormula": stale_formula, "fields[]": ["Status"], "maxRecords": 10},
+                headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
                 timeout=10,
             )
-            # Cache the full response payload so the poll endpoint can include label URL
-            cached_payload = {"status": status_update.get("Status", "Needs Review")}
-            if status_update.get("Status") == "Needs Review" and label_pdf_b64:
-                # Label was generated but email failed — surface download URL
-                cached_payload["labelUrl"] = label_download_url
-            _return_status_cache[record_id] = cached_payload
+            for stale in stale_resp.json().get("records", []):
+                if stale["id"] != record_id:
+                    _delete_unsubmitted_return(stale["id"])
+        except Exception as cleanup_err:
+            print(f"[process_label] Stale record cleanup failed: {cleanup_err}")
+        return True, None
 
-            # ── On success, delete any other stale "Needs Review" records for this order ──
-            if status_update.get("Status") == "Label Sent":
-                try:
-                    order_num = data.get("orderNumber", "")
-                    stale_formula = (f"AND({{Order Number}}='{order_num}'"
-                                     f",{{Status}}='Needs Review',{{Type}}='Return')")
-                    stale_resp = req_lib.get(
-                        f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}",
-                        params={"filterByFormula": stale_formula, "fields[]": ["Status"], "maxRecords": 10},
-                        headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
-                        timeout=10,
-                    )
-                    for stale in stale_resp.json().get("records", []):
-                        if stale["id"] != record_id:
-                            req_lib.delete(
-                                f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{stale['id']}",
-                                headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}"},
-                                timeout=10,
-                            )
-                except Exception as cleanup_err:
-                    print(f"[process_label] Stale record cleanup failed: {cleanup_err}")
-        except Exception as e:
-            print(f"[process_label] Failed for record {record_id}: {e}")
-            _return_status_cache[record_id] = "Needs Review"
-            try:
-                req_lib.patch(
-                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
-                    headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}", "Content-Type": "application/json"},
-                    json={"fields": {"Status": "Needs Review", "Status Notes": f"Label generation failed: {e}"}},
-                    timeout=10,
-                )
-            except Exception:
-                pass
+    # CS submissions (BA Ops order page, CS portal) wait for the label so the
+    # person submitting sees right away whether the return went in.
+    if data.get("csException"):
+        ok, message = process_label(record_id, data, addr)
+        if not ok:
+            return Response(json.dumps({"success": False, "error": f"Return not submitted. {message}"}),
+                            headers=c, mimetype="application/json")
+        return Response(json.dumps({"success": True, "recordId": record_id}), headers=c, mimetype="application/json")
 
+    # Customers: respond now; the page polls /api/return-status for the outcome.
     threading.Thread(target=process_label, args=(record_id, data, addr), daemon=True).start()
-
-    # ── Respond immediately — label + email handled in background ─────────
     return Response(json.dumps({"success": True, "recordId": record_id}), headers=c, mimetype="application/json")
 
 
@@ -3827,7 +3891,13 @@ def return_status(record_id):
             headers={"Authorization": f"Bearer {read_token}"},
             timeout=8,
         )
-        at_fields = at_resp.json().get("fields", {})
+        at_json = at_resp.json()
+        if at_resp.status_code == 404 or (isinstance(at_json.get("error"), (dict, str)) and "NOT_FOUND" in json.dumps(at_json.get("error"))):
+            # Record removed = the label was never made, so nothing was submitted.
+            return Response(json.dumps({"status": "Failed",
+                                        "message": "The return label couldn't be made."}),
+                            headers=cors(), mimetype="application/json")
+        at_fields = at_json.get("fields", {})
         at_status = at_fields.get("Status", "New")
         # Populate cache so subsequent polls are fast
         _return_status_cache[record_id] = at_status
@@ -7150,6 +7220,9 @@ _SORT_LAST_PARENTS = {
 @app.route("/api/admin/retry-label/<return_record_id>", methods=["POST"])
 def admin_retry_label(return_record_id):
     """Re-trigger label generation + email for an existing return record."""
+    # Buys a label and emails a customer — CS password required (was open to anyone).
+    if not CS_ADMIN_PASSWORD or request.headers.get("X-CS-Password", "") != CS_ADMIN_PASSWORD:
+        return Response(json.dumps({"ok": False, "error": "Unauthorized"}), status=401, mimetype="application/json")
     read_token  = AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
     if not read_token or not write_token or not RETURNS_TABLE_ID:
@@ -7164,16 +7237,21 @@ def admin_retry_label(return_record_id):
         if not fields:
             return Response(json.dumps({"ok": False, "error": "Record not found or no fields"}), status=404, mimetype="application/json")
 
-        # Address stored as "Name, Street1, City, State, PostalCode" (5-part)
+        # Address stored as "Name, Street1[, Street2], City, State, PostalCode":
+        # read city/state/zip from the END so a street2 doesn't shift them.
         addr_str = fields.get("Confirmed Shipping Address", "")
         parts = [p.strip() for p in addr_str.split(",")]
+        if len(parts) < 5:
+            return Response(json.dumps({"ok": False, "error": f"Can't read the address: {addr_str}"}),
+                            status=400, mimetype="application/json")
+        streets = parts[1:-3]
         addr = {
-            "name":       parts[0] if len(parts) > 0 else "",
-            "street1":    parts[1] if len(parts) > 1 else "",
-            "street2":    "",
-            "city":       parts[2] if len(parts) > 2 else "",
-            "state":      parts[3].strip() if len(parts) > 3 else "",
-            "postalCode": parts[4].strip() if len(parts) > 4 else "",
+            "name":       parts[0],
+            "street1":    streets[0] if streets else "",
+            "street2":    ", ".join(streets[1:]),
+            "city":       parts[-3],
+            "state":      parts[-2],
+            "postalCode": parts[-1],
         }
         body    = request.get_json() or {}
         # orderId not stored in Airtable — caller must supply it, or we parse from WC link
@@ -7191,57 +7269,47 @@ def admin_retry_label(return_record_id):
             "orderId":        order_id,
         }
 
-        # Reset status to New so background thread can update it
+        # Never buy a second label for a return that already has one.
+        if fields.get("Return Tracking #"):
+            return Response(json.dumps({"ok": False, "error": "This return already has a label"}),
+                            status=409, mimetype="application/json")
+
+        # Runs while the caller waits, so the answer says whether it worked. A
+        # failure leaves the record exactly as it was.
+        addr_for_label = {**addr, "phone": data.get("phone", "")}
+        try:
+            tracking_number, label_pdf_b64 = create_return_label(
+                data.get("orderId"), addr_for_label,
+                customer_email=data.get("email", ""), order_number=data.get("orderNumber", ""),
+            )
+            if not label_pdf_b64:
+                raise Exception("ShipStation made a label but sent no PDF back")
+        except Exception as ex:
+            print(f"[retry-label] failed for {return_record_id}: {ex}")
+            return Response(json.dumps({"ok": False, "error": _plain_label_error(ex)}),
+                            status=502, mimetype="application/json")
+
+        label_url = f"{FLASK_BASE_URL}/api/return-label/{return_record_id}"
         req_lib.patch(
             f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{return_record_id}",
             headers={"Authorization": f"Bearer {write_token}", "Content-Type": "application/json"},
-            json={"fields": {"Status": "New", "Status Notes": "Retrying label generation"}},
+            json={"fields": {"Return Tracking #": tracking_number, "Label PDF Data": label_pdf_b64, "Return Label URL": label_url}},
             timeout=10,
         )
-
-        # Re-run label generation in background
-        def _retry(rid, d, a):
-            try:
-                addr_for_label = {
-                    "name": a.get("name", d.get("customerName", "")),
-                    "street1": a.get("street1", ""), "street2": a.get("street2", ""),
-                    "city": a.get("city", ""), "state": a.get("state", ""),
-                    "postalCode": a.get("postalCode", ""), "phone": d.get("phone", ""),
-                }
-                tracking_number, label_pdf_b64 = create_return_label(
-                    d.get("orderId"), addr_for_label,
-                    customer_email=d.get("email", ""), order_number=d.get("orderNumber", ""),
-                )
-                if not label_pdf_b64:
-                    raise Exception("No PDF data returned by ShipStation")
-                import time as _t
-                label_url = f"{FLASK_BASE_URL}/api/return-label/{rid}"
-                req_lib.patch(
-                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{rid}",
-                    headers={"Authorization": f"Bearer {write_token}", "Content-Type": "application/json"},
-                    json={"fields": {"Return Tracking #": tracking_number, "Label PDF Data": label_pdf_b64, "Return Label URL": label_url}},
-                    timeout=10,
-                )
-                status_update = {"Status": "Needs Review", "Status Notes": "No customer email on file"}
-                if d.get("email"):
-                    ok, err = send_return_label_email(d["email"], d.get("customerName", ""), d.get("orderNumber", ""), label_pdf_b64)
-                    status_update = {"Status": "Label Sent"} if ok else {"Status": "Needs Review", "Status Notes": f"Email failed: {err}"}
-                req_lib.patch(
-                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{rid}",
-                    headers={"Authorization": f"Bearer {write_token}", "Content-Type": "application/json"},
-                    json={"fields": status_update}, timeout=10,
-                )
-                print(f"[retry-label] {rid} → {status_update.get('Status')}")
-            except Exception as ex:
-                print(f"[retry-label] failed for {rid}: {ex}")
-                req_lib.patch(
-                    f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{rid}",
-                    headers={"Authorization": f"Bearer {write_token}", "Content-Type": "application/json"},
-                    json={"fields": {"Status": "Needs Review", "Status Notes": f"Retry failed: {ex}"}}, timeout=10,
-                )
-
-        threading.Thread(target=_retry, args=(return_record_id, data, addr), daemon=True).start()
-        return Response(json.dumps({"ok": True, "message": "Label generation re-triggered"}), mimetype="application/json")
+        note = "No customer email on file — send the customer their label."
+        if data.get("email"):
+            ok, err = send_return_label_email(data["email"], data.get("customerName", ""), data.get("orderNumber", ""), label_pdf_b64)
+            note = "" if ok else "The label email didn't go out — send the customer their label."
+            if not ok:
+                print(f"[retry-label] email failed for {return_record_id}: {err}")
+        req_lib.patch(
+            f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{return_record_id}",
+            headers={"Authorization": f"Bearer {write_token}", "Content-Type": "application/json"},
+            json={"fields": {"Status": "Label Sent", "Status Notes": note}}, timeout=10,
+        )
+        print(f"[retry-label] {return_record_id} → Label Sent {tracking_number}")
+        return Response(json.dumps({"ok": True, "tracking": tracking_number, "emailed": not note}),
+                        mimetype="application/json")
     except Exception as e:
         return Response(json.dumps({"ok": False, "error": str(e)}), status=500, mimetype="application/json")
 

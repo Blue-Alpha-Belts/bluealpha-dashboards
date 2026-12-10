@@ -471,6 +471,16 @@
       </div>
       <p style="margin-top:12px;">Questions? <a href="mailto:info@bluealpha.us" style="color:var(--navy); font-weight:700;">info@bluealpha.us</a> · <a href="tel:6789613304" style="color:var(--navy); font-weight:700;">678-961-3304</a></p>
     </div>
+    <!-- Label couldn't be made: nothing was submitted -->
+    <div id="success-failed" class="success-screen hidden">
+      <div style="font-size:2rem; margin-bottom:16px;">⚠️</div>
+      <h2>We couldn't create your return label.</h2>
+      <p>Your return was <strong>not</strong> submitted. Please try again in a few minutes. If it still doesn't work, contact us and we'll set it up for you.</p>
+      <p style="margin-top:12px;">Questions? <a href="mailto:info@bluealpha.us" style="color:var(--navy); font-weight:700;">info@bluealpha.us</a> · <a href="tel:6789613304" style="color:var(--navy); font-weight:700;">678-961-3304</a></p>
+      <div style="margin-top:28px;">
+        <button onclick="location.reload()" style="padding:12px 24px; background:var(--navy); color:#fff; border:none; border-radius:6px; font-weight:700; font-size:0.95rem; cursor:pointer;">Try Again</button>
+      </div>
+    </div>
   </div>
 
 </div>
@@ -827,9 +837,12 @@ async function pollReturnStatus(recordId, attempts) {
   try {
     const res = await fetch(API_BASE + '/api/return-status/' + recordId);
     const data = await res.json();
-    if (data.status === 'Label Sent') {
+    if (data.status === 'Failed') {
+      // Label never made = nothing submitted; say so and let them try again.
+      showSuccessState('failed');
+    } else if (data.status === 'Label Sent' && !data.emailFailed) {
       showSuccessState(sentState);
-    } else if (data.status === 'Needs Review') {
+    } else if (data.status === 'Label Sent' || data.status === 'Needs Review') {
       if (orderData && orderData.international) {
         document.getElementById('review-heading').textContent = 'We had trouble emailing your return instructions.';
         document.querySelector('#review-no-label p').textContent = 'Your return request has been received and our team will follow up shortly with instructions for shipping it back to us.';
@@ -866,6 +879,7 @@ function showSuccessState(state) {
   document.getElementById('success-sent').classList.add('hidden');
   document.getElementById('success-intl').classList.add('hidden');
   document.getElementById('success-review').classList.add('hidden');
+  document.getElementById('success-failed').classList.add('hidden');
   document.getElementById('success-' + state).classList.remove('hidden');
 }
 </script>

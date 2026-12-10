@@ -875,7 +875,7 @@
       <!-- Return: needs review -->
       <div id="return-success-review" class="success-screen hidden">
         <div style="font-size:2rem; margin-bottom:16px;">⚠️</div>
-        <h2>Needs Manual Review</h2>
+        <h2>Label email didn't send</h2>
         <p id="cs-review-msg">Return was saved to Airtable, but the label couldn't be auto-generated. Please create the label manually in ShipStation and send it to the customer.</p>
         <div style="margin-top:28px;">
           <button onclick="resetForm()" class="btn btn-primary">Submit Another</button>
@@ -1606,13 +1606,18 @@ async function csSubmitReturn() {
         : 'The return label has been emailed to ' + email + '.';
       document.getElementById('cs-review-msg').textContent = intlReturn
         ? 'Return was saved to Airtable, but the ship-back instructions email couldn\'t be sent. Please email the customer manually with the return address.'
-        : 'Return was saved to Airtable, but the label couldn\'t be auto-generated. Please create the label manually in ShipStation and send it to the customer.';
+        : 'The label was made, but the email to the customer didn\'t go out. Send the customer their label.';
       showSuccessState('return-success-pending');
       pollStatus(data.recordId);
     } else {
       throw new Error(data.error || 'Unknown error');
     }
   } catch (e) {
+    // Show the portal's one-line reason (e.g. "Return not submitted. ShipStation …").
+    if (e && e.message && e.message !== 'Unknown error') {
+      errEl.innerHTML = '<strong>Submission failed</strong> ';
+      errEl.appendChild(document.createTextNode(e.message));
+    }
     errEl.classList.add('show');
   }
   btn.disabled = false;
@@ -2493,8 +2498,8 @@ async function pollStatus(recordId, attempts) {
   try {
     const res = await fetch(API_BASE + '/api/return-status/' + recordId);
     const data = await res.json();
-    if (data.status === 'Label Sent')   { showSuccessState('return-success-sent'); }
-    else if (data.status === 'Needs Review') { showSuccessState('return-success-review'); }
+    if (data.status === 'Label Sent' && !data.emailFailed) { showSuccessState('return-success-sent'); }
+    else if (data.status === 'Label Sent' || data.status === 'Needs Review') { showSuccessState('return-success-review'); }
     else if (attempts < 12) { setTimeout(() => pollStatus(recordId, attempts + 1), 5000); }
     else { showSuccessState('return-success-sent'); }
   } catch (e) {
