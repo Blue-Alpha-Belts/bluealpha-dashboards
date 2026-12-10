@@ -3368,6 +3368,36 @@ def _plain_label_error(e):
     return f"The label couldn't be made ({text[:200]})."
 
 
+def _slack_return_problem(headline, data, detail=""):
+    """DM Patty on Slack whenever a return label wasn't made or wasn't emailed
+    (Patty 2026-12-10). Sent by the blue_alpha_hub bot; never blocks the request."""
+    token = os.environ.get("SLACK_HUB_BOT_TOKEN", "")
+    user = os.environ.get("SLACK_RETURNS_ALERT_USER", "")
+    who = "CS (Blue Alpha Ops)" if data.get("csException") else "the customer, on the returns page"
+    text = "\n".join(x for x in [
+        f"*{headline}*",
+        f"Order {data.get('orderNumber', '?')} — {data.get('customerName', '')} {data.get('email', '')}".strip(),
+        f"Submitted by {who}",
+        f"Reason: {data.get('reasonForReturn', '')}" if data.get("reasonForReturn") else "",
+        f"Items:\n{data.get('itemsToReturn', '')}" if data.get("itemsToReturn") else "",
+        detail,
+    ] if x)
+    if not token or not user:
+        print(f"[slack_return_problem] not configured — would have sent: {text}")
+        return
+
+    def _send():
+        try:
+            r = req_lib.post("https://slack.com/api/chat.postMessage",
+                             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"},
+                             json={"channel": user, "text": text}, timeout=10)
+            if not r.json().get("ok"):
+                print(f"[slack_return_problem] Slack said: {r.text[:300]}")
+        except Exception as se:
+            print(f"[slack_return_problem] send failed: {se}")
+    threading.Thread(target=_send, daemon=True).start()
+
+
 def _delete_unsubmitted_return(record_id):
     """A return whose label was never bought was never submitted: remove the
     Returns record and any Return Items rows already made for it."""
@@ -3716,6 +3746,8 @@ def submit_return():
                                      "Status Notes": (f"{status_notes_value}\n\nThe ship-back instructions "
                                                       "email didn't go out — email the customer.").strip()}
                     print(f"[process_international] Instructions email failed for record {record_id}")
+                    _slack_return_problem("International return: ship-back instructions NOT emailed", data,
+                                          "The customer was told there was a problem and to contact us.")
                 req_lib.patch(
                     f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
                     headers={"Authorization": f"Bearer {RETURNS_WRITE_TOKEN}", "Content-Type": "application/json"},
@@ -3727,6 +3759,8 @@ def submit_return():
             except Exception as e:
                 print(f"[process_international] Failed for record {record_id}: {e}")
                 _return_status_cache[record_id] = {"status": "Label Sent", "emailFailed": True}
+                _slack_return_problem("International return: ship-back instructions may NOT have been emailed", data,
+                                      f"Error: {str(e)[:200]}\nThe customer was told there was a problem and to contact us.")
                 try:
                     req_lib.patch(
                         f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{RETURNS_TABLE_ID}/{record_id}",
@@ -3773,6 +3807,8 @@ def submit_return():
             print(f"[process_label] Not submitted — order {data.get('orderNumber','')} record {record_id}: {e}")
             _delete_unsubmitted_return(record_id)
             _return_status_cache[record_id] = {"status": "Failed", "message": message}
+            _slack_return_problem("Return NOT submitted — the label couldn't be made", data,
+                                  f"{message}\nThe customer was told there was a problem and to contact us.")
             return False, message
 
         label_download_url = f"{FLASK_BASE_URL}/api/return-label/{record_id}"
@@ -3837,6 +3873,8 @@ def submit_return():
         if email_problem:
             cached_payload["emailFailed"] = True
             cached_payload["labelUrl"] = label_download_url
+            _slack_return_problem("Return label made but NOT emailed to the customer", data,
+                                  f"{email_problem}\nTracking {tracking_number}. Label: {label_download_url}")
         _return_status_cache[record_id] = cached_payload
 
         # ── Remove any old "Needs Review" leftovers for this order ──

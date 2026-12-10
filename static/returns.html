@@ -458,28 +458,12 @@
         <button onclick="location.reload()" style="padding:12px 24px; background:transparent; color:var(--navy); border:2px solid var(--navy); border-radius:6px; font-weight:700; font-size:0.95rem; cursor:pointer;">Start Another Return</button>
       </div>
     </div>
-    <!-- Needs review state -->
-    <div id="success-review" class="success-screen hidden">
-      <div style="font-size:2rem; margin-bottom:16px;">⚠️</div>
-      <h2 id="review-heading">We had trouble sending your label.</h2>
-      <div id="review-label-download" class="hidden" style="margin:16px 0;">
-        <p>Your return label was generated — we just couldn't email it. You can download it directly here:</p>
-        <a id="review-label-link" href="#" target="_blank" style="display:inline-block;margin-top:10px;padding:12px 24px;background:var(--navy);color:#fff;border-radius:6px;font-weight:700;text-decoration:none;font-size:0.95rem;">⬇ Download Return Label</a>
-      </div>
-      <div id="review-no-label">
-        <p>Your return request has been received and our team will follow up shortly with your label.</p>
-      </div>
-      <p style="margin-top:12px;">Questions? <a href="mailto:info@bluealpha.us" style="color:var(--navy); font-weight:700;">info@bluealpha.us</a> · <a href="tel:6789613304" style="color:var(--navy); font-weight:700;">678-961-3304</a></p>
-    </div>
-    <!-- Label couldn't be made: nothing was submitted -->
+    <!-- Any label problem: one message, no promises (Patty 2026-12-10) -->
     <div id="success-failed" class="success-screen hidden">
       <div style="font-size:2rem; margin-bottom:16px;">⚠️</div>
-      <h2>We couldn't create your return label.</h2>
-      <p>Your return was <strong>not</strong> submitted. Please try again in a few minutes. If it still doesn't work, contact us and we'll set it up for you.</p>
-      <p style="margin-top:12px;">Questions? <a href="mailto:info@bluealpha.us" style="color:var(--navy); font-weight:700;">info@bluealpha.us</a> · <a href="tel:6789613304" style="color:var(--navy); font-weight:700;">678-961-3304</a></p>
-      <div style="margin-top:28px;">
-        <button onclick="location.reload()" style="padding:12px 24px; background:var(--navy); color:#fff; border:none; border-radius:6px; font-weight:700; font-size:0.95rem; cursor:pointer;">Try Again</button>
-      </div>
+      <h2>There was a problem with your return.</h2>
+      <p>Please contact us and we'll help you with it.</p>
+      <p style="margin-top:12px;"><a href="mailto:info@bluealpha.us" style="color:var(--navy); font-weight:700;">info@bluealpha.us</a> · <a href="tel:6789613304" style="color:var(--navy); font-weight:700;">678-961-3304</a></p>
     </div>
   </div>
 
@@ -833,43 +817,26 @@ async function pollReturnStatus(recordId, attempts) {
     return;
   }
   attempts = attempts || 0;
-  const maxAttempts = 12; // 12 × 5s = 60s max
+  const maxAttempts = 24; // 24 × 5s = 2 min max
   try {
     const res = await fetch(API_BASE + '/api/return-status/' + recordId);
     const data = await res.json();
-    if (data.status === 'Failed') {
-      // Label never made = nothing submitted; say so and let them try again.
-      showSuccessState('failed');
-    } else if (data.status === 'Label Sent' && !data.emailFailed) {
+    if (data.status === 'Label Sent' && !data.emailFailed) {
       showSuccessState(sentState);
-    } else if (data.status === 'Label Sent' || data.status === 'Needs Review') {
-      if (orderData && orderData.international) {
-        document.getElementById('review-heading').textContent = 'We had trouble emailing your return instructions.';
-        document.querySelector('#review-no-label p').textContent = 'Your return request has been received and our team will follow up shortly with instructions for shipping it back to us.';
-      }
-      // If label was generated but only email failed, show the download link
-      if (data.labelUrl) {
-        document.getElementById('review-label-download').classList.remove('hidden');
-        document.getElementById('review-no-label').classList.add('hidden');
-        document.getElementById('review-label-link').href = data.labelUrl;
-      } else {
-        document.getElementById('review-label-download').classList.add('hidden');
-        document.getElementById('review-no-label').classList.remove('hidden');
-      }
-      showSuccessState('review');
+    } else if (data.status === 'Failed' || data.status === 'Label Sent' || data.status === 'Needs Review') {
+      // Any problem (no label, or label made but not emailed): one plain
+      // "there was a problem — contact us". Never "we'll follow up" (Patty 2026-12-10).
+      showSuccessState('failed');
     } else if (attempts < maxAttempts) {
       setTimeout(() => pollReturnStatus(recordId, attempts + 1), 5000);
     } else {
-      // Timed out — show review state
-      document.getElementById('review-label-download').classList.add('hidden');
-      document.getElementById('review-no-label').classList.remove('hidden');
-      showSuccessState('review');
+      showSuccessState('failed');
     }
   } catch (e) {
     if (attempts < maxAttempts) {
       setTimeout(() => pollReturnStatus(recordId, attempts + 1), 5000);
     } else {
-      showSuccessState(sentState);
+      showSuccessState('failed');
     }
   }
 }
@@ -878,7 +845,6 @@ function showSuccessState(state) {
   document.getElementById('success-pending').classList.add('hidden');
   document.getElementById('success-sent').classList.add('hidden');
   document.getElementById('success-intl').classList.add('hidden');
-  document.getElementById('success-review').classList.add('hidden');
   document.getElementById('success-failed').classList.add('hidden');
   document.getElementById('success-' + state).classList.remove('hidden');
 }
