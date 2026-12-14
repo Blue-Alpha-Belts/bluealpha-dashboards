@@ -287,6 +287,16 @@ def redirect_http_to_https():
         return redirect(request.url.replace("http://", "https://", 1), 301)
 
 @app.after_request
+def log_write_requests(response):
+    # One line per write request with the client address, so a probe like the
+    # 2026-12-14 scan can be traced and blocked at the edge. Reads are not
+    # logged (noise); the body never is.
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+        print(f"[req] {ip} {request.method} {request.path} -> {response.status_code}")
+    return response
+
+@app.after_request
 def add_security_headers(response):
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     # Don't let the browser MIME-sniff responses into a different content type.
@@ -9567,12 +9577,21 @@ def apply_page():
         # host that loses it.
         _CERT_FIELD_ID   = "fldjhp5RMGjtSSRoS"  # Customers → Tax Exemption Certificate
         _CERT_UPLOAD_MAX = 5 * 1024 * 1024
+        # A certificate is a PDF or a photo. The file is renamed and its type
+        # is set from the extension — the client's filename and content type
+        # are not trusted (2026-12-14: a scanner sent ../../static/x.txt,
+        # .php, .svg and .html; an SVG/HTML attachment can run script when a
+        # staff member previews it in Airtable).
+        _CERT_TYPES = {"pdf": "application/pdf", "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png"}
         if tax_exempt and cert_file and cert_file.filename and record_id:
             try:
                 file_bytes   = cert_file.read()
-                filename     = cert_file.filename or "exemption-certificate"
-                content_type = cert_file.content_type or "application/octet-stream"
-                if len(file_bytes) > _CERT_UPLOAD_MAX:
+                _ext         = (cert_file.filename or "").rsplit(".", 1)[-1].lower() if "." in (cert_file.filename or "") else ""
+                content_type = _CERT_TYPES.get(_ext)
+                filename     = f"exemption-certificate-{record_id}.{_ext}"
+                if not content_type:
+                    print(f"[apply] cert NOT attached to {record_id} — type .{_ext or '?'} not allowed (pdf/jpg/png only)")
+                elif len(file_bytes) > _CERT_UPLOAD_MAX:
                     print(f"[apply] cert NOT attached to {record_id} — {filename} is "
                           f"{len(file_bytes)} bytes, over the {_CERT_UPLOAD_MAX} upload cap")
                 else:
@@ -11316,16 +11335,30 @@ def portal_team_add(user):
     write_token = APPLY_WRITE_TOKEN or RETURNS_WRITE_TOKEN
     read_token  = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     try:
-        # Fetch company name for invite email
-        company_name = ""
+        # Fetch the parent account: its name for the invite email, and its
+        # Application Status, which the new member inherits. Until 2026-12-14
+        # every member was written as Approved whatever the parent was, so a
+        # self-registered (quote-only) account could mint Approved Admin
+        # logins under its own company — a scanner did exactly that.
+        company_name = "Blue Alpha"
+        parent_status = None
         try:
             pr = req_lib.get(f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{CUSTOMERS_TABLE_ID}/{customer_id}",
                              headers=at_headers(read_token), timeout=10)
-            company_name = pr.json().get("fields", {}).get("Organization Name", "Blue Alpha")
+            pf = pr.json().get("fields", {}) if pr.ok else {}
+            company_name  = pf.get("Organization Name") or "Blue Alpha"
+            parent_status = (pf.get("Application Status") or "").strip() if pr.ok else None
         except Exception:
-            company_name = "Blue Alpha"
+            parent_status = None
+        if parent_status is None:
+            return Response(json.dumps({"error": "Could not verify your account. Please try again."}),
+                            status=503, headers=c, mimetype="application/json")
+        if parent_status and parent_status != "Approved":
+            return Response(json.dumps({"error": "Team members can be added once your account is approved."}),
+                            status=403, headers=c, mimetype="application/json")
 
-        # Create sub-user record (no username/password yet — pending setup)
+        # Create sub-user record (no username/password yet — pending setup).
+        # Blank parent status = legacy customer, allowed (same rule as login).
         fields = {
             "Main Contact Name":  f"{first_name} {last_name}",
             "Main Contact Email": email,
