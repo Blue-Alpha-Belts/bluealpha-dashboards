@@ -19506,6 +19506,7 @@ def pd_portal_order_detail(record_id):
 WPS_FUL_STORE_ID        = 243481    # "WPS Nexus" — the Shopify dropship store (billable)
 WPS_RESTOCK_STORE_ID    = 143792    # "Warrior Poet Society" — restock/portal shipments (never billed)
 WPS_INCORRECT_STORE_ID  = 199349    # "Incorrect Item Sent" — its label costs are credited back
+WPS_SIZING_EXCH_STORE_ID = 116425   # "Sizing Exchanges" — billed like the Nexus store (Patty 2026-12-17)
 WPS_CUSTOMER_RECORD_ID  = "recoiW57of2qTtNAg"
 WPS_FUL_CUTOVER_ISO     = "2026-05-01"  # first fulfillment-basis month; placed<=4/30 excluded in May
 WPS_EXCHANGE_SKU        = "belt-size-exchange"
@@ -19692,7 +19693,15 @@ def _wps_compute(month_str, force=False):
 
     start, end = _wps_month_bounds(month_str)
     outbound, return_labels = _wps_pull_shipments(month_str)
-    ful = [s for s in outbound if s["store_id"] == WPS_FUL_STORE_ID]
+    # Billable: the Nexus store, the WPS account's Sizing Exchanges store, and any
+    # other shipment carrying the size-exchange product — so an exchange made in
+    # the "wrong" store is still billed (Patty 2026-12-17: "needs fixed"). Restock
+    # and Incorrect Item Sent are never billed; Warranty / Lost Item replacements
+    # are ours and stay off the bill.
+    ful = [s for s in outbound
+           if s["store_id"] in (WPS_FUL_STORE_ID, WPS_SIZING_EXCH_STORE_ID)
+           or (s["store_id"] not in (WPS_RESTOCK_STORE_ID, WPS_INCORRECT_STORE_ID)
+               and any(it["sku"] == WPS_EXCHANGE_SKU for it in s["items"]))]
     restock = [s for s in outbound if s["store_id"] == WPS_RESTOCK_STORE_ID]
     incorrect = [s for s in outbound if s["store_id"] == WPS_INCORRECT_STORE_ID]
     incorrect_returns = [s for s in return_labels if s["store_id"] == WPS_INCORRECT_STORE_ID]
@@ -19849,7 +19858,7 @@ def _wps_create_draft(month_str):
     order_id = "" if _bao_orders_on() else _next_order_id(read_token)
     from datetime import datetime as _dt, timezone as _tz
     today = _dt.now(_tz.utc).date().isoformat()
-    notes = (f"WPS monthly fulfillment invoice — orders SHIPPED {month_str} from the WPS Nexus store "
+    notes = (f"WPS monthly fulfillment invoice — orders SHIPPED {month_str} from the WPS Nexus + Sizing Exchanges stores "
              f"({comp['order_count']} orders, {comp['unit_count']} units). "
              f"Incorrect-item credit ${comp['incorrect_total']:.2f} (actual label costs, Incorrect Item Sent store). "
              f"Returns Credit ${comp['returns_total']:.2f} for {len(comp['returns_rows'])} WPS belt check-in(s) "
@@ -20517,8 +20526,11 @@ def admin_fulfillment_generate():
         return Response(json.dumps({"error": str(e)}), status=500, headers=c, mimetype="application/json")
 
 
+WPS_DRAFT_DAY = 5   # day of the month the prior month's drafts are built
+
+
 def _wps_monthly_worker():
-    """On the 1st (and as a catch-up on any later day), create the prior month's
+    """On the 5th (and as a catch-up on any later day), create the prior month's
     draft invoice + stats row if missing. Checks daily at 7 AM ET."""
     import time as _t
     from zoneinfo import ZoneInfo
@@ -20540,7 +20552,10 @@ def _wps_monthly_worker():
     while True:
         try:
             now_et = _dt.now(ZoneInfo("America/New_York"))
+            # Built on the 5th, not the 1st (Patty 2026-12-17), so late voids and
+            # fixes in ShipStation for the month are in before the draft is made.
             due = (now_et.hour == 7
+                   and now_et.day >= WPS_DRAFT_DAY
                    and _last_run_day != now_et.date()
                    and (now_et - _started).total_seconds() >= 300)
             prior = (now_et.date().replace(day=1) - _td(days=1)).strftime("%Y-%m")
