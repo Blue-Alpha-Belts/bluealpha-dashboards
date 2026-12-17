@@ -234,6 +234,68 @@ def _bao_refused(c):
     return Response(json.dumps({"error": "This is handled in Blue Alpha Ops now (Airtable Exit domain 5): use its Orders page."}),
                     status=409, headers=c, mimetype="application/json")
 
+# ── Blue Alpha Ops (BAO) returns API — Airtable Exit domain 6 ─────────────
+# With CS_RETURNS_URL and CS_RETURNS_KEY set, every return, cancellation,
+# refund request, reship, warranty request and size exchange this app used
+# to make (the Airtable rows, the ShipStation orders and labels, the
+# customer emails) is made by BAO instead (Blue Alpha Project B,
+# src/cs/cs-api.ts), which copies every row into Airtable — so the pages
+# here keep reading Airtable as before. Unset, nothing changes. Setting the
+# variable IS the switch for this app (PHASE3-SWITCH-DOMAIN6.md); it goes
+# with BAO's own cs_writer switch, without which BAO refuses the writes
+# (409), and with the Make 11 PM scenario and the sync worker's inventory
+# ping, which BAO's own jobs replace.
+CS_RETURNS_URL = os.environ.get("CS_RETURNS_URL", "").rstrip("/")
+CS_RETURNS_KEY = os.environ.get("CS_RETURNS_KEY", "")
+
+def _bao_cs_on():
+    return bool(CS_RETURNS_URL and CS_RETURNS_KEY)
+
+def _cs_headers(staff):
+    h = {"X-CS-Key": CS_RETURNS_KEY, "Content-Type": "application/json"}
+    if staff:
+        # Only ever after this app's own CS password check passed: the header
+        # is what lets BAO skip identity checks, decide warranties, buy
+        # labels and email a different address.
+        h["X-CS-Staff"] = "1"
+    return h
+
+def _cs_call(method, path, body=None, staff=False, timeout=60):
+    """One call to BAO's returns API: (status_code, parsed JSON)."""
+    r = req_lib.request(method, f"{CS_RETURNS_URL}/api/cs{path}", headers=_cs_headers(staff),
+                        json=body if body is not None else {}, timeout=timeout)
+    try:
+        j = r.json()
+    except Exception:
+        j = {"error": (r.text or "")[:300]}
+    if not r.ok and isinstance(j, dict):
+        # The pages here read the failure text off one of three keys.
+        j = {"success": False, "status": "error", "ok": False, **j}
+    return r.status_code, j
+
+def _cs(method, path, body=None, staff=False, c=None, timeout=60, reshape=None):
+    """Answer a route with BAO's answer: BAO's JSON (reshaped on success if
+    asked) with BAO's status code; 502 if BAO cannot be reached."""
+    try:
+        status, j = _cs_call(method, path, body, staff=staff, timeout=timeout)
+    except Exception as e:
+        print(f"[bao-cs] {method} {path} unreachable: {e}", flush=True)
+        return Response(json.dumps({"success": False, "status": "error", "ok": False, "error": f"BAO unreachable: {e}"}),
+                        status=502, headers=c or cors(), mimetype="application/json")
+    if reshape and 200 <= status < 300:
+        j = reshape(j)
+    return Response(json.dumps(j), status=status, headers=c or cors(), mimetype="application/json")
+
+def _cs_refused(c):
+    """The routes BAO's own pages and jobs replaced: once BAO is the writer, this app no longer may."""
+    return Response(json.dumps({"ok": False, "success": False, "status": "error",
+                                "error": "This is handled in Blue Alpha Ops now (Airtable Exit domain 6): use its Returns, Warranty and Exchange pages."}),
+                    status=409, headers=c, mimetype="application/json")
+
+def _cs_key_ok():
+    """The X-BA-CS-Key shared secret on the request (the CS app's resend buttons)."""
+    return bool(CS_INVOICE_SHARED_SECRET) and request.headers.get("X-BA-CS-Key", "") == CS_INVOICE_SHARED_SECRET
+
 # WooCommerce REST API (read-only key; used to warn/block on already-refunded orders)
 WC_API_URL          = os.environ.get("WC_API_URL", "https://www.bluealphabelts.com")
 WC_CONSUMER_KEY     = os.environ.get("WC_CONSUMER_KEY", "")
@@ -1332,6 +1394,9 @@ def verify_order():
     if not order_number or (not last_name and not email_input):
         return _answer("verify-order", order_number, "not_found", c)
 
+    if _bao_cs_on():
+        return _cs("POST", "/verify-order", data, c=c)
+
     try:
         from datetime import datetime, timezone, timedelta
 
@@ -1608,6 +1673,9 @@ def cs_lookup_order():
 
     mode = data.get("mode", "").strip()  # 'missing' | 'incorrect' | '' (default)
 
+    if _bao_cs_on():
+        return _cs("POST", "/lookup-order", {"orderNumber": order_number, "mode": mode}, staff=True, c=c)
+
     try:
         # Fetch order — no eligibility check, just pull the data
         r = req_lib.get("https://ssapi.shipstation.com/orders",
@@ -1883,6 +1951,9 @@ def _cs_reship_submit(mode, data, c):
     from datetime import datetime, timezone
     if not CS_ADMIN_PASSWORD or data.get("password", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"status": "unauthorized"}), status=401, headers=c, mimetype="application/json")
+
+    if _bao_cs_on():
+        return _cs("POST", f"/reships/{mode}", data, staff=True, c=c)
 
     order_number   = str(data.get("orderNumber", "")).strip()
     order_id       = data.get("orderId")
@@ -2181,6 +2252,12 @@ def cs_verify_exchange():
     if not order_number:
         return Response(json.dumps({"status": "not_found"}), headers=c, mimetype="application/json")
 
+    if _bao_cs_on():
+        # BAO answers one shape for both flows; this route's callers expect
+        # "international" and then ask cs-verify-intl-exchange.
+        return _cs("POST", "/verify-exchange", {"orderNumber": order_number}, staff=True, c=c,
+                   reshape=lambda j: {"status": "international"} if j.get("status") == "eligible" and j.get("flow") == "intl" else j)
+
     try:
         r = req_lib.get("https://ssapi.shipstation.com/orders",
                         params={"orderNumber": order_number},
@@ -2320,6 +2397,9 @@ def cs_verify_intl_exchange():
     if not order_number:
         return Response(json.dumps({"status": "not_found"}), headers=c, mimetype="application/json")
 
+    if _bao_cs_on():
+        return _cs("POST", "/verify-exchange", {"orderNumber": order_number, "flow": "intl"}, staff=True, c=c)
+
     try:
         r = req_lib.get("https://ssapi.shipstation.com/orders",
                         params={"orderNumber": order_number},
@@ -2435,6 +2515,9 @@ def cs_intl_exchange_submit():
 
     if not CS_ADMIN_PASSWORD or data.get("csPassword", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"error": "unauthorized"}), status=401, headers=c, mimetype="application/json")
+
+    if _bao_cs_on():
+        return _cs("POST", "/intl", data, staff=True, c=c)
 
     if not STRIPE_SECRET_KEY:
         return Response(json.dumps({"error": "Stripe not configured"}),
@@ -2679,6 +2762,9 @@ def submit_lost_refund():
     if not CS_ADMIN_PASSWORD or data.get("password", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"status": "unauthorized"}), status=401, headers=c, mimetype="application/json")
 
+    if _bao_cs_on():
+        return _cs("POST", "/lost-refunds", data, staff=True, c=c)
+
     from datetime import datetime, timezone
 
     order_number  = data.get("orderNumber", "").strip()
@@ -2749,6 +2835,9 @@ def submit_shipping_refund():
     if not CS_ADMIN_PASSWORD or data.get("csPassword", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"success": False, "error": "Unauthorized"}),
                         status=401, headers=c, mimetype="application/json")
+
+    if _bao_cs_on():
+        return _cs("POST", "/shipping-refunds", data, staff=True, c=c)
 
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response(json.dumps({"success": False, "error": "Airtable not configured"}),
@@ -2827,6 +2916,9 @@ def submit_reshipment():
     # Validate CS password
     if not CS_ADMIN_PASSWORD or data.get("password", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"status": "unauthorized"}), status=401, headers=c, mimetype="application/json")
+
+    if _bao_cs_on():
+        return _cs("POST", "/reships/lost", data, staff=True, c=c)
 
     original_order_number = data.get("orderNumber", "").strip()
     items = data.get("items", [])  # [{"sku": ..., "name": ..., "quantity": ...}]
@@ -2989,6 +3081,9 @@ def submit_cancellation():
     if not CS_ADMIN_PASSWORD or data.get("csPassword", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"success": False, "error": "Unauthorized"}),
                         status=401, headers=c, mimetype="application/json")
+
+    if _bao_cs_on():
+        return _cs("POST", "/cancellations", data, staff=True, c=c)
 
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response(json.dumps({"success": False, "error": "Airtable not configured"}),
@@ -3541,6 +3636,11 @@ def submit_return():
             return Response(json.dumps({"success": False, "error": "Unauthorized"}),
                             status=401, headers=c, mimetype="application/json")
 
+    if _bao_cs_on():
+        # staff only once the password above passed — that is what lets BAO
+        # skip the identity check and the window
+        return _cs("POST", "/returns", data, staff=bool(data.get("csException")), c=c, timeout=90)
+
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response(json.dumps({"success": False, "error": "Airtable not configured"}),
                         status=500, headers=c, mimetype="application/json")
@@ -3924,6 +4024,8 @@ def return_status(record_id):
     """Poll for the current status of a return record.
     Reads from in-memory cache first; falls back to Airtable so app restarts
     don't cause a permanently stuck 'New' status."""
+    if _bao_cs_on():
+        return _cs("GET", f"/return-status/{record_id}", timeout=15)
     cached = _return_status_cache.get(record_id)
     if cached:
         # Cache may be a dict (new format) or a plain status string (legacy/exception path)
@@ -4021,6 +4123,11 @@ def mark_all_received(record_id):
     """Mark all Return Items as Received (Qty Received = Qty Submitted) and stamp the
     parent return's Received Date if it has none yet. (The parent Status is NOT set here
     — CS sets that from the Ops app; the docstring used to claim otherwise.)"""
+    if _bao_cs_on():
+        # The Airtable button formula that linked here is retired with the
+        # switch; the check-in lives on BAO's return page.
+        return Response("<h2>Check returns in on Blue Alpha Ops now (cs.bluealphaops.com) — this link is retired.</h2>",
+                        status=409, mimetype="text/html")
     if not RETURN_ITEMS_TABLE_ID or not AIRTABLE_OPS_TOKEN:
         return Response("<h2>Not configured</h2>", status=500, mimetype="text/html")
     try:
@@ -4113,6 +4220,8 @@ def return_received_webhook(record_id):
     """Called by an Airtable automation when a Returns record status changes to
     'Items Received' or 'Partial Received'. Finds all Return Items where
     Received=True and Qty Received > 0, then creates Inventory Adjustment records."""
+    if _bao_cs_on():
+        return _cs_refused(cors())
     read_token  = AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
     results = []
@@ -4187,6 +4296,9 @@ def cron_return_inventory():
     """Cron endpoint — runs at 1am daily.
     Finds all Return Items where Received=True AND Inventory Added is not checked,
     creates an Inventory Adjustment for each, then marks Inventory Added=True."""
+    if _bao_cs_on():
+        # BAO restocks received items itself (cs-write.ts returnsRestock)
+        return _cs_refused(cors())
     read_token  = AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
     results = []
@@ -4354,6 +4466,16 @@ def refunded_webhook(record_id):
 @app.route("/api/return-label/<record_id>")
 def return_label_pdf(record_id):
     """Serve a return label PDF from the base64 data stored in Airtable."""
+    if _bao_cs_on():
+        try:
+            r = req_lib.get(f"{CS_RETURNS_URL}/api/cs/returns/{record_id}/label",
+                            headers={"X-CS-Key": CS_RETURNS_KEY}, timeout=30)
+        except Exception as e:
+            return Response(f"Error: {e}", status=502)
+        if r.status_code != 200:
+            return Response("No label PDF on file — please contact support", status=404)
+        return Response(r.content, mimetype="application/pdf",
+                        headers={"Content-Disposition": r.headers.get("Content-Disposition", f'attachment; filename="return-label-{record_id}.pdf"')})
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response("Not configured", status=500)
     try:
@@ -4412,6 +4534,8 @@ def resend_return_label(record_id):
 
     Same record-id-as-capability model as /api/return-label — worst case a
     caller re-sends a customer their own label."""
+    if _bao_cs_on():
+        return _cs("POST", f"/returns/{record_id}/resend-label", request.get_json(silent=True) or {}, staff=_cs_key_ok())
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response(json.dumps({"ok": False, "error": "Not configured"}),
                         status=500, mimetype="application/json")
@@ -4635,6 +4759,8 @@ def send_exchange_reminder(tracking):
     if not to_email or "@" not in to_email:
         return Response(json.dumps({"ok": False, "error": "Valid recipient email required"}),
                         status=400, mimetype="application/json")
+    if _bao_cs_on():
+        return _cs("POST", "/exchange-reminder", body, staff=True)
     try:
         stage = int(body.get("stage") or 14)
     except (TypeError, ValueError):
@@ -4674,6 +4800,8 @@ def resend_exchange_label(tracking):
         return Response(json.dumps({"ok": False, "error": "Email not configured"}),
                         status=500, mimetype="application/json")
     body = request.get_json(silent=True) or {}
+    if _bao_cs_on():
+        return _cs("POST", "/exchange-label", {**body, "exchangeOrder": body.get("exchangeOrder") or tracking}, staff=True)
     to_email = (body.get("email") or "").strip()
     pdf_url = (body.get("labelPdf") or "").strip()
     exchange_order = (body.get("exchangeOrder") or tracking).strip()
@@ -5035,6 +5163,8 @@ def send_rts_address_check():
 def resend_warranty_label(record_id):
     """Re-send the warranty return-label email (CS app button). Label PDFs are
     stored on the record since 2026-07-29; older requests have none."""
+    if _bao_cs_on():
+        return _cs("POST", f"/warranty/{record_id}/resend-label", request.get_json(silent=True) or {}, staff=_cs_key_ok())
     if not WARRANTY_TABLE_ID or not WARRANTY_WRITE_TOKEN:
         return Response(json.dumps({"ok": False, "error": "Not configured"}),
                         status=500, mimetype="application/json")
@@ -5079,6 +5209,8 @@ def resend_warranty_label(record_id):
 def resend_warranty_confirmation(record_id):
     """Re-send the we-received-your-request confirmation for a warranty request.
     Same body as the one warranty_submit sends on plain customer submissions."""
+    if _bao_cs_on():
+        return _cs("POST", f"/warranty/{record_id}/resend-confirmation", request.get_json(silent=True) or {}, staff=_cs_key_ok())
     if not WARRANTY_TABLE_ID or not WARRANTY_WRITE_TOKEN:
         return Response(json.dumps({"ok": False, "error": "Not configured"}),
                         status=500, mimetype="application/json")
@@ -5128,6 +5260,8 @@ def resend_cancellation_email(record_id):
     Cancellation. The record stores no email (the submit flow emails the
     address from the ShipStation lookup and never saves it), so fall back to
     the order's ShipStation customerEmail."""
+    if _bao_cs_on():
+        return _cs("POST", f"/returns/{record_id}/resend-cancellation-email", request.get_json(silent=True) or {}, staff=_cs_key_ok())
     if not RETURNS_TABLE_ID or not RETURNS_WRITE_TOKEN:
         return Response(json.dumps({"ok": False, "error": "Not configured"}),
                         status=500, mimetype="application/json")
@@ -5204,6 +5338,10 @@ def send_warranty_clarification(record_id):
         if not reason:
             return Response(json.dumps({"ok": False, "error": "No reason given"}),
                             status=400, mimetype="application/json")
+        if _bao_cs_on():
+            # This route has no gate of its own today (slice 5 closes it), so
+            # the staff header here grants nothing a caller did not already have.
+            return _cs("POST", f"/warranty/{record_id}/clarification", data, staff=True)
         read_token = AIRTABLE_BASE_TOKEN or AIRTABLE_OPS_TOKEN or WARRANTY_WRITE_TOKEN
         r = req_lib.get(
             f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{WARRANTY_TABLE_ID}/{record_id}",
@@ -5621,6 +5759,11 @@ def verify_exchange():
     if not order_number or (not email_input and not last_name_input):
         return _answer("verify-exchange", order_number, "not_found", c)
 
+    if _bao_cs_on():
+        # the domestic form's callers expect "international" and move to the intl form
+        return _cs("POST", "/verify-exchange", data, c=c,
+                   reshape=lambda j: {"status": "international"} if j.get("status") == "eligible" and j.get("flow") == "intl" else j)
+
     try:
         from datetime import datetime, timezone, timedelta
 
@@ -5825,6 +5968,8 @@ def exchange_options():
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "POST"})
     c = cors()
     data = request.get_json() or {}
+    if _bao_cs_on():
+        return _cs("POST", "/exchange-options", data, c=c)
     parent_product_id = data.get("parentProductId", "").strip()
 
     if not parent_product_id:
@@ -5904,6 +6049,8 @@ def submit_exchange():
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "POST"})
     c = cors()
     data = request.get_json() or {}
+    if _bao_cs_on():
+        return _cs("POST", "/exchanges", data, c=c, timeout=90)
 
     from datetime import datetime, timezone, timedelta
 
@@ -7271,6 +7418,8 @@ def admin_retry_label(return_record_id):
     # Buys a label and emails a customer — CS password required (was open to anyone).
     if not CS_ADMIN_PASSWORD or request.headers.get("X-CS-Password", "") != CS_ADMIN_PASSWORD:
         return Response(json.dumps({"ok": False, "error": "Unauthorized"}), status=401, mimetype="application/json")
+    if _bao_cs_on():
+        return _cs("POST", f"/returns/{return_record_id}/retry-label", request.get_json(silent=True) or {}, staff=True, timeout=90)
     read_token  = AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     write_token = RETURNS_WRITE_TOKEN
     if not read_token or not write_token or not RETURNS_TABLE_ID:
@@ -7365,6 +7514,8 @@ def admin_retry_label(return_record_id):
 @app.route("/api/admin/delete-return-items", methods=["POST"])
 def admin_delete_return_items():
     """Delete specific Return Item records by ID list."""
+    if _bao_cs_on():
+        return _cs_refused(cors())
     write_token = RETURNS_WRITE_TOKEN
     if not write_token or not RETURN_ITEMS_TABLE_ID:
         return Response(json.dumps({"ok": False, "error": "Not configured"}), status=500, mimetype="application/json")
@@ -12441,6 +12592,11 @@ def verify_international_exchange():
     if not order_number or (not email_input and not last_name_input):
         return _answer("verify-international-exchange", order_number, "not_found", c)
 
+    if _bao_cs_on():
+        # BAO answers "domestic" for a US order here, as this route does, and
+        # issues the exchangeToken the submit routes hand back to it.
+        return _cs("POST", "/verify-exchange", {**data, "flow": "intl"}, c=c)
+
     try:
         from datetime import datetime, timezone, timedelta
 
@@ -12609,6 +12765,8 @@ def intl_exchange_options():
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "POST"})
     c = cors()
     data = request.get_json() or {}
+    if _bao_cs_on():
+        return _cs("POST", "/exchange-options", data, c=c)
     parent_product_id = data.get("parentProductId", "").strip()
 
     if not parent_product_id:
@@ -12658,6 +12816,12 @@ def create_international_checkout():
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "POST"})
     c = cors()
     data = request.get_json() or {}
+
+    if _bao_cs_on():
+        # BAO checks the exchangeToken it issued at verify time itself and
+        # answers {"url": ...} like this route; the success redirect below
+        # still lands here and is forwarded too.
+        return _cs("POST", "/intl", data, c=c)
 
     # Same ticket as the APO path. Stripe makes the money side honest here, but
     # the stale-record sweep below still deletes by order number, so an
@@ -12819,6 +12983,9 @@ def submit_apo_exchange():
     c = cors()
     data = request.get_json() or {}
 
+    if _bao_cs_on():
+        return _cs("POST", "/intl/apo", data, c=c)
+
     # The order number comes from the signed ticket, never from the request —
     # see issue_exchange_ticket(). No ticket, no exchange.
     order_number = read_exchange_ticket(data.get("exchangeToken"))
@@ -12973,6 +13140,19 @@ def international_success():
     if not ref_id:
         return redirect("https://exchange.bluealphabelts.com/exchange/international?success=1")
 
+    if _bao_cs_on():
+        # BAO marks the row paid and emails the customer. A repeated redirect
+        # answers 409 (already paid) — nothing to do with it either way.
+        try:
+            status, j = _cs_call("POST", "/intl/success", {"ref": ref_id}, timeout=30)
+            if status >= 300:
+                print(f"[international-success] BAO {status}: {j.get('error') if isinstance(j, dict) else j}", flush=True)
+        except Exception as e:
+            print(f"[international-success] BAO unreachable: {e}", flush=True)
+        if request.headers.get("X-Requested-With") == "fetch" or "application/json" in request.headers.get("Accept", ""):
+            return Response(json.dumps({"ok": True}), headers=cors(), mimetype="application/json")
+        return redirect("https://exchange.bluealphabelts.com/exchange/international?success=1")
+
     # --- Resolve data from in-memory cache or Airtable ---
     airtable_record_id = None
     order_number   = ""
@@ -13093,6 +13273,9 @@ def submit_international_tracking():
         return Response(json.dumps({"success": False, "error": "Missing order number or tracking number"}),
                         status=400, headers=c, mimetype="application/json")
 
+    if _bao_cs_on():
+        return _cs("POST", "/intl/tracking", data, c=c)
+
     try:
         airtable_read_token = AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
 
@@ -13154,6 +13337,10 @@ def confirm_international_movement(record_id):
     if request.method == "OPTIONS":
         return Response("", headers={**cors(), "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "POST"})
     c = cors()
+
+    if _bao_cs_on():
+        # No gate of its own today (slice 5 closes it): the staff header grants nothing new.
+        return _cs("POST", f"/intl/{record_id}/confirm-movement", {}, staff=True, c=c, timeout=90)
 
     try:
         from datetime import datetime, timezone
@@ -13537,6 +13724,9 @@ def cron_intl_exchange():
     Finds international exchange records where Movement Confirmed = true
     and Exchange Order # is blank, then creates ShipStation orders for each.
     """
+    if _bao_cs_on():
+        # BAO's cs-intl-movement job (every 20 min) does this now
+        return _cs_refused(cors())
     read_token = AIRTABLE_OPS_TOKEN or RETURNS_WRITE_TOKEN
     results = []
     try:
@@ -17265,6 +17455,24 @@ def warranty_submit():
             )
         photos = photos[:5]  # cap at 5 (photos are optional for CS submissions)
 
+        if _bao_cs_on():
+            # Staff is the /cs page's form, which sends the CS password with
+            # its decision; the public /warranty form never decides anything,
+            # so without the password the approval fields are dropped.
+            staff = bool(CS_ADMIN_PASSWORD and request.form.get("csPassword", "") == CS_ADMIN_PASSWORD)
+            body = {
+                "firstName": first_name, "lastName": last_name, "email": email, "phone": phone,
+                "address": address, "city": city, "state": state, "zip": zip_code,
+                "repairDescription": repair_description, "originalOrderNum": original_order_num,
+                "originalPurchaserLastName": original_purchaser_last_name,
+                "photos": [{"filename": p.filename or "photo.jpg", "contentType": p.mimetype or "image/jpeg",
+                            "base64": base64.b64encode(p.read()).decode("ascii")} for p in photos],
+            }
+            if staff:
+                body["approval"] = approval
+                body["replacementItem"] = replacement_item_val
+            return _cs("POST", "/warranty", body, staff=staff, c=c, timeout=120)
+
         # ── Step 1: Create Airtable record (no photos yet) ──
         from datetime import datetime as _dt_sub, timezone as _tz_sub
         fields = {
@@ -17830,6 +18038,14 @@ def warranty_webhook():
                 status=400, headers=c, mimetype="application/json",
             )
 
+        if _bao_cs_on():
+            if trigger == "approval_changed":
+                return _cs("POST", f"/warranty/{record_id}/decide", {}, staff=True, c=c, timeout=120)
+            if trigger == "received_changed":
+                return _cs("POST", f"/warranty/{record_id}/received", {}, staff=True, c=c, timeout=90)
+            return Response(json.dumps({"success": False, "error": f"Unknown trigger: {trigger}"}),
+                            status=400, headers=c, mimetype="application/json")
+
         # ── Duplicate-call guard: reject if this record is already being processed
         #    or was processed within the last 5 minutes ──
         processing_key = f"{record_id}:{trigger}"
@@ -18376,6 +18592,10 @@ def _warranty_scan():
     _read_tok = AIRTABLE_OPS_TOKEN or AIRTABLE_BASE_TOKEN or WARRANTY_WRITE_TOKEN
 
     while True:
+        if _bao_cs_on():
+            # BAO's own warranty jobs run the decisions and labels now
+            _time.sleep(300)
+            continue
         now_et = _dt.now(_ET)
         current_hour = now_et.hour
         secs_since_start = (now_et - _process_start).total_seconds()

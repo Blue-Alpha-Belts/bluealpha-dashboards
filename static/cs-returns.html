@@ -2635,6 +2635,9 @@ async function submitWarrantyForm() {
   formData.append('originalPurchaserLastName', document.getElementById('w-originalPurchaserLastName').value.trim());
   formData.append('approval',         approval);
   formData.append('replacementItem',  replacementItem);
+  // Proof this decision comes from the CS page: without it the decision
+  // fields are dropped once BAO handles warranty submissions.
+  formData.append('csPassword',       csPassword);
 
   try {
     const resp = await fetch('/api/warranty/submit', { method: 'POST', body: formData });
